@@ -1807,6 +1807,7 @@ async fn resume_candidate_matches_cwd_reads_latest_turn_context() -> std::io::Re
             network: None,
             file_system_sandbox_policy: None,
             model: "test-model".to_string(),
+            history_portability_debt: None,
             comp_hash: None,
             personality: None,
             collaboration_mode: None,

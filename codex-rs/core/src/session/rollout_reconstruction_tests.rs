@@ -240,8 +240,10 @@ async fn record_initial_history_restores_world_state_baseline(input: BaselineTur
         (
             Some(PreviousTurnSettings {
                 model: context_item.model.clone(),
+                model_provider: Some(turn_context.config.model_provider_id.clone()),
                 comp_hash: context_item.comp_hash.clone(),
                 realtime_active: context_item.realtime_active,
+                history_portability_debt: false,
             }),
             serde_json::to_value(Some(context_item)).unwrap(),
         )
@@ -279,6 +281,8 @@ async fn record_initial_history_resumed_bare_turn_context_does_not_hydrate_previ
         network: None,
         file_system_sandbox_policy: None,
         model: previous_model.to_string(),
+        model_provider: Some(turn_context.config.model_provider_id.clone()),
+        history_portability_debt: None,
         comp_hash: None,
         personality: turn_context.personality(),
         collaboration_mode: Some(turn_context.collaboration_mode()),
@@ -305,6 +309,7 @@ async fn record_initial_history_resumed_bare_turn_context_does_not_hydrate_previ
         .await;
 
     assert_eq!(session.previous_turn_settings().await, None);
+    assert_eq!(session.loaded_history_model_provider().await, None);
     assert!(session.reference_context_item().await.is_none());
 }
 
@@ -329,6 +334,8 @@ async fn record_initial_history_resumed_hydrates_previous_turn_settings_from_lif
         network: None,
         file_system_sandbox_policy: None,
         model: previous_model.to_string(),
+        model_provider: Some(turn_context.config.model_provider_id.clone()),
+        history_portability_debt: None,
         comp_hash: Some("comp-hash-a".to_string()),
         personality: turn_context.personality(),
         collaboration_mode: Some(turn_context.collaboration_mode()),
@@ -391,8 +398,10 @@ async fn record_initial_history_resumed_hydrates_previous_turn_settings_from_lif
         session.previous_turn_settings().await,
         Some(PreviousTurnSettings {
             model: previous_model.to_string(),
+            model_provider: Some(turn_context.config.model_provider_id.clone()),
             comp_hash: Some("comp-hash-a".to_string()),
             realtime_active: Some(turn_context.realtime_active),
+            history_portability_debt: false,
         })
     );
 }
@@ -507,8 +516,10 @@ async fn reconstruct_history_rollback_keeps_history_and_metadata_in_sync_for_com
         reconstructed.previous_turn_settings,
         Some(PreviousTurnSettings {
             model: turn_context.model_info().slug.clone(),
+            model_provider: Some(turn_context.config.model_provider_id.clone()),
             comp_hash: None,
             realtime_active: Some(turn_context.realtime_active),
+            history_portability_debt: false,
         })
     );
     assert_eq!(
@@ -608,8 +619,10 @@ async fn reconstruct_history_rollback_keeps_history_and_metadata_in_sync_for_inc
         reconstructed.previous_turn_settings,
         Some(PreviousTurnSettings {
             model: turn_context.model_info().slug.clone(),
+            model_provider: Some(turn_context.config.model_provider_id.clone()),
             comp_hash: None,
             realtime_active: Some(turn_context.realtime_active),
+            history_portability_debt: false,
         })
     );
     assert_eq!(
@@ -745,8 +758,10 @@ async fn reconstruct_history_rollback_skips_non_user_turns_for_history_and_metad
         reconstructed.previous_turn_settings,
         Some(PreviousTurnSettings {
             model: turn_context.model_info().slug.clone(),
+            model_provider: Some(turn_context.config.model_provider_id.clone()),
             comp_hash: None,
             realtime_active: Some(turn_context.realtime_active),
+            history_portability_debt: false,
         })
     );
     assert_eq!(
@@ -850,8 +865,10 @@ async fn reconstruct_history_rollback_counts_inter_agent_assistant_turns() {
         reconstructed.previous_turn_settings,
         Some(PreviousTurnSettings {
             model: turn_context.model_info().slug.clone(),
+            model_provider: Some(turn_context.config.model_provider_id.clone()),
             comp_hash: None,
             realtime_active: Some(turn_context.realtime_active),
+            history_portability_debt: false,
         })
     );
     assert_eq!(
@@ -1088,8 +1105,10 @@ async fn record_initial_history_resumed_rollback_drops_incomplete_user_turn_comp
         session.previous_turn_settings().await,
         Some(PreviousTurnSettings {
             model: turn_context.model_info().slug.clone(),
+            model_provider: Some(turn_context.config.model_provider_id.clone()),
             comp_hash: None,
             realtime_active: Some(turn_context.realtime_active),
+            history_portability_debt: false,
         })
     );
     assert_eq!(
@@ -1608,6 +1627,8 @@ async fn record_initial_history_resumed_turn_context_after_compaction_reestablis
         network: None,
         file_system_sandbox_policy: None,
         model: previous_model.to_string(),
+        model_provider: Some(turn_context.config.model_provider_id.clone()),
+        history_portability_debt: None,
         comp_hash: None,
         personality: turn_context.personality(),
         collaboration_mode: Some(turn_context.collaboration_mode()),
@@ -1682,8 +1703,10 @@ async fn record_initial_history_resumed_turn_context_after_compaction_reestablis
         session.previous_turn_settings().await,
         Some(PreviousTurnSettings {
             model: previous_model.to_string(),
+            model_provider: Some(turn_context.config.model_provider_id.clone()),
             comp_hash: None,
             realtime_active: Some(turn_context.realtime_active),
+            history_portability_debt: false,
         })
     );
     assert_eq!(
@@ -1705,6 +1728,8 @@ async fn record_initial_history_resumed_turn_context_after_compaction_reestablis
             network: None,
             file_system_sandbox_policy: None,
             model: previous_model.to_string(),
+            model_provider: Some(turn_context.config.model_provider_id.clone()),
+            history_portability_debt: None,
             comp_hash: None,
             personality: turn_context.personality(),
             collaboration_mode: Some(turn_context.collaboration_mode()),
@@ -1740,6 +1765,8 @@ async fn record_initial_history_resumed_aborted_turn_without_id_clears_active_tu
         network: None,
         file_system_sandbox_policy: None,
         model: previous_model.to_string(),
+        model_provider: None,
+        history_portability_debt: None,
         comp_hash: None,
         personality: turn_context.personality(),
         collaboration_mode: Some(turn_context.collaboration_mode()),
@@ -1843,8 +1870,10 @@ async fn record_initial_history_resumed_aborted_turn_without_id_clears_active_tu
         session.previous_turn_settings().await,
         Some(PreviousTurnSettings {
             model: previous_model.to_string(),
+            model_provider: None,
             comp_hash: None,
             realtime_active: Some(turn_context.realtime_active),
+            history_portability_debt: false,
         })
     );
     assert!(session.reference_context_item().await.is_none());
@@ -1878,6 +1907,8 @@ async fn record_initial_history_resumed_unmatched_abort_preserves_active_turn_fo
         network: None,
         file_system_sandbox_policy: None,
         model: current_model.to_string(),
+        model_provider: None,
+        history_portability_debt: None,
         comp_hash: None,
         personality: turn_context.personality(),
         collaboration_mode: Some(turn_context.collaboration_mode()),
@@ -1975,8 +2006,10 @@ async fn record_initial_history_resumed_unmatched_abort_preserves_active_turn_fo
         session.previous_turn_settings().await,
         Some(PreviousTurnSettings {
             model: current_model.to_string(),
+            model_provider: None,
             comp_hash: None,
             realtime_active: Some(turn_context.realtime_active),
+            history_portability_debt: false,
         })
     );
     assert_eq!(
@@ -2008,6 +2041,8 @@ async fn record_initial_history_resumed_trailing_incomplete_turn_compaction_clea
         network: None,
         file_system_sandbox_policy: None,
         model: previous_model.to_string(),
+        model_provider: None,
+        history_portability_debt: None,
         comp_hash: None,
         personality: turn_context.personality(),
         collaboration_mode: Some(turn_context.collaboration_mode()),
@@ -2102,8 +2137,10 @@ async fn record_initial_history_resumed_trailing_incomplete_turn_compaction_clea
         session.previous_turn_settings().await,
         Some(PreviousTurnSettings {
             model: previous_model.to_string(),
+            model_provider: None,
             comp_hash: None,
             realtime_active: Some(turn_context.realtime_active),
+            history_portability_debt: false,
         })
     );
     assert!(session.reference_context_item().await.is_none());
@@ -2153,8 +2190,10 @@ async fn record_initial_history_resumed_trailing_incomplete_turn_preserves_turn_
         session.previous_turn_settings().await,
         Some(PreviousTurnSettings {
             model: turn_context.model_info().slug.clone(),
+            model_provider: Some(turn_context.config.model_provider_id.clone()),
             comp_hash: None,
             realtime_active: Some(turn_context.realtime_active),
+            history_portability_debt: false,
         })
     );
     assert_eq!(
@@ -2186,6 +2225,8 @@ async fn record_initial_history_resumed_replaced_incomplete_compacted_turn_clear
         network: None,
         file_system_sandbox_policy: None,
         model: previous_model.to_string(),
+        model_provider: None,
+        history_portability_debt: None,
         comp_hash: None,
         personality: turn_context.personality(),
         collaboration_mode: Some(turn_context.collaboration_mode()),
@@ -2292,9 +2333,387 @@ async fn record_initial_history_resumed_replaced_incomplete_compacted_turn_clear
         session.previous_turn_settings().await,
         Some(PreviousTurnSettings {
             model: previous_model.to_string(),
+            model_provider: None,
             comp_hash: None,
             realtime_active: Some(turn_context.realtime_active),
+            history_portability_debt: false,
         })
     );
     assert!(session.reference_context_item().await.is_none());
+}
+
+#[tokio::test]
+async fn record_initial_history_resumed_legacy_turn_context_restores_provider_from_session_meta() {
+    let (session, turn_context) = make_session_and_context().await;
+    let thread_id = ThreadId::default();
+
+    // Simulate a legacy rollout: the per-turn context predates
+    // TurnContextItem.model_provider, while SessionMeta still records
+    // which provider produced the persisted history.
+    let mut previous_context_item = turn_context.to_turn_context_item();
+    previous_context_item.turn_id = Some("legacy-provider-turn".to_string());
+    previous_context_item.model = "grok-4.6".to_string();
+    previous_context_item.model_provider = None;
+
+    let rollout_items = {
+        let mut items = vec![RolloutItem::SessionMeta(SessionMetaLine {
+            meta: SessionMeta {
+                session_id: thread_id.into(),
+                id: thread_id,
+                model_provider: Some("openai".to_string()),
+                ..SessionMeta::default()
+            },
+            git: None,
+        })];
+
+        items.extend(completed_user_turn_rollout(
+            previous_context_item.clone(),
+            vec![RolloutItem::ResponseItem(
+                assistant_message("legacy answer").into(),
+            )],
+        ));
+
+        items
+    };
+
+    session
+        .record_initial_history(InitialHistory::Resumed(ResumedHistory {
+            conversation_id: thread_id,
+            history: Arc::new(rollout_items),
+            rollout_path: Some(PathBuf::from("/tmp/legacy-provider-resume.jsonl")),
+        }))
+        .await;
+
+    assert_eq!(
+        session.previous_turn_settings().await,
+        Some(PreviousTurnSettings {
+            model: previous_context_item.model.clone(),
+            model_provider: Some("openai".to_string()),
+            comp_hash: previous_context_item.comp_hash.clone(),
+            realtime_active: previous_context_item.realtime_active,
+            history_portability_debt: false,
+        })
+    );
+    assert_eq!(
+        session.loaded_history_model_provider().await,
+        Some("openai".to_string())
+    );
+}
+
+fn previous_turn_settings_for_portability(
+    model: &str,
+    model_provider: Option<&str>,
+) -> PreviousTurnSettings {
+    PreviousTurnSettings {
+        model: model.to_string(),
+        model_provider: model_provider.map(str::to_string),
+        comp_hash: None,
+        realtime_active: None,
+        history_portability_debt: false,
+    }
+}
+
+fn session_meta_rollout_item(thread_id: ThreadId, model_provider: Option<&str>) -> RolloutItem {
+    RolloutItem::SessionMeta(SessionMetaLine {
+        meta: SessionMeta {
+            session_id: thread_id.into(),
+            id: thread_id,
+            model_provider: model_provider.map(str::to_string),
+            ..SessionMeta::default()
+        },
+        git: None,
+    })
+}
+
+#[test]
+fn history_portability_transition_falls_back_to_loaded_history_provider() {
+    // Guardian-like resume: no surviving previous turn, but SessionMeta still
+    // records that the loaded history was produced by openai.
+    assert!(history_portability_transition(
+        None,
+        Some("openai"),
+        "grok-4.6",
+        "custom",
+    ));
+    assert!(!history_portability_transition(
+        None,
+        Some("openai"),
+        "grok-4.6",
+        "openai",
+    ));
+    // A previous turn without its own provider still uses SessionMeta.
+    assert!(history_portability_transition(
+        Some(&previous_turn_settings_for_portability("grok-4.6", None)),
+        Some("openai"),
+        "grok-4.6",
+        "custom",
+    ));
+}
+
+#[test]
+fn history_portability_transition_prefers_surviving_previous_turn_provider() {
+    let previous_custom = previous_turn_settings_for_portability("grok-4.6", Some("custom"));
+    let previous_openai = previous_turn_settings_for_portability("grok-4.6", Some("openai"));
+    let mut previous_custom_with_debt = previous_custom.clone();
+    previous_custom_with_debt.history_portability_debt = true;
+
+    // A no-debt surviving custom turn must not hide openai-owned opaque history
+    // recorded by SessionMeta. This is the polluted guardian-thread resume case.
+    assert!(history_portability_transition(
+        Some(&previous_custom),
+        Some("openai"),
+        "grok-4.6",
+        "custom",
+    ));
+    // Previous-turn provider still wins when it itself differs from current.
+    assert!(history_portability_transition(
+        Some(&previous_openai),
+        Some("custom"),
+        "grok-4.6",
+        "custom",
+    ));
+    // Once sticky debt is recorded, the helper does not re-detect the SessionMeta
+    // mismatch; run_turn still opens the boundary from persisted debt.
+    assert!(!history_portability_transition(
+        Some(&previous_custom_with_debt),
+        Some("openai"),
+        "grok-4.6",
+        "custom",
+    ));
+}
+
+#[test]
+fn history_portability_transition_opens_boundary_for_no_debt_surviving_turn_with_session_meta_mismatch()
+ {
+    let previous_custom = previous_turn_settings_for_portability("grok-4.6", Some("custom"));
+    assert!(!previous_custom.history_portability_debt);
+    assert!(history_portability_transition(
+        Some(&previous_custom),
+        Some("openai"),
+        "grok-4.6",
+        "custom",
+    ));
+}
+
+#[test]
+fn history_portability_transition_does_not_invent_model_or_unknown_provider() {
+    // Missing provenance must stay unknown rather than guessing a switch.
+    assert!(!history_portability_transition(
+        None, None, "grok-4.6", "custom",
+    ));
+    // Model mismatch still requires a real previous turn model. SessionMeta
+    // provider provenance must not invent one.
+    assert!(!history_portability_transition(
+        None,
+        Some("openai"),
+        "grok-4.6",
+        "openai",
+    ));
+    assert!(history_portability_transition(
+        Some(&previous_turn_settings_for_portability(
+            "gpt-5.4",
+            Some("openai")
+        )),
+        Some("openai"),
+        "grok-4.6",
+        "openai",
+    ));
+}
+
+#[tokio::test]
+async fn record_initial_history_resumed_no_debt_custom_turn_still_uses_session_meta_provider_mismatch()
+ {
+    let (session, turn_context) = make_session_and_context().await;
+    let thread_id = ThreadId::default();
+    let previous_context_item = TurnContextItem {
+        turn_id: Some(turn_context.sub_id.clone()),
+        root_turn_id: None,
+        #[allow(deprecated)]
+        cwd: turn_context.cwd.clone(),
+        workspace_roots: None,
+        current_date: turn_context.current_date.clone(),
+        timezone: turn_context.timezone.clone(),
+        approval_policy: turn_context.approval_policy(),
+        approvals_reviewer: None,
+        sandbox_policy: turn_context.sandbox_policy(),
+        permission_profile: None,
+        active_permission_profile: None,
+        network: None,
+        file_system_sandbox_policy: None,
+        model: "grok-4.6".to_string(),
+        model_provider: Some("custom".to_string()),
+        history_portability_debt: None,
+        comp_hash: None,
+        personality: turn_context.personality(),
+        collaboration_mode: Some(turn_context.collaboration_mode()),
+        multi_agent_version: None,
+        multi_agent_mode: None,
+        realtime_active: Some(turn_context.realtime_active),
+        cyber_access_program: None,
+        effort: turn_context.reasoning_effort().cloned(),
+        summary: codex_protocol::config_types::ReasoningSummary::Auto,
+    };
+    let rollout_items = vec![
+        session_meta_rollout_item(thread_id, Some("openai")),
+        RolloutItem::EventMsg(EventMsg::UserMessage(
+            codex_protocol::protocol::UserMessageEvent {
+                client_id: None,
+                message: "MIGRATED-1".to_string(),
+                images: None,
+                local_images: Vec::new(),
+                text_elements: Vec::new(),
+                ..Default::default()
+            },
+        )),
+        RolloutItem::TurnContext(previous_context_item),
+    ];
+
+    let reconstructed = session
+        .reconstruct_history_from_rollout(&turn_context, &rollout_items)
+        .await;
+    assert_eq!(
+        reconstructed.previous_turn_settings,
+        Some(PreviousTurnSettings {
+            model: "grok-4.6".to_string(),
+            model_provider: Some("custom".to_string()),
+            comp_hash: None,
+            realtime_active: Some(turn_context.realtime_active),
+            history_portability_debt: false,
+        })
+    );
+    assert_eq!(
+        reconstructed.loaded_history_model_provider.as_deref(),
+        Some("openai")
+    );
+    assert!(history_portability_transition(
+        reconstructed.previous_turn_settings.as_ref(),
+        reconstructed.loaded_history_model_provider.as_deref(),
+        "grok-4.6",
+        "custom",
+    ));
+
+    session
+        .record_initial_history(InitialHistory::Resumed(ResumedHistory {
+            conversation_id: thread_id,
+            history: Arc::new(rollout_items),
+            rollout_path: Some(PathBuf::from("/tmp/guardian-polluted-resume.jsonl")),
+        }))
+        .await;
+
+    assert_eq!(
+        session
+            .previous_turn_settings()
+            .await
+            .as_ref()
+            .map(|previous| (
+                previous.model.as_str(),
+                previous.model_provider.as_deref(),
+                previous.history_portability_debt,
+            )),
+        Some(("grok-4.6", Some("custom"), false))
+    );
+    assert_eq!(
+        session.loaded_history_model_provider().await.as_deref(),
+        Some("openai")
+    );
+    assert!(history_portability_transition(
+        session.previous_turn_settings().await.as_ref(),
+        session.loaded_history_model_provider().await.as_deref(),
+        "grok-4.6",
+        "custom",
+    ));
+}
+
+#[tokio::test]
+async fn record_initial_history_resumed_session_meta_without_surviving_turn_hydrates_history_provider()
+ {
+    let (session, turn_context) = make_session_and_context().await;
+    let thread_id = ThreadId::default();
+    let rollout_items = vec![
+        session_meta_rollout_item(thread_id, Some("openai")),
+        RolloutItem::ResponseItem(assistant_message("guardian seed").into()),
+    ];
+
+    let reconstructed = session
+        .reconstruct_history_from_rollout(&turn_context, &rollout_items)
+        .await;
+    assert_eq!(reconstructed.previous_turn_settings, None);
+    assert_eq!(
+        reconstructed.loaded_history_model_provider.as_deref(),
+        Some("openai")
+    );
+    assert!(history_portability_transition(
+        reconstructed.previous_turn_settings.as_ref(),
+        reconstructed.loaded_history_model_provider.as_deref(),
+        turn_context.model_info().slug.as_str(),
+        "custom",
+    ));
+    assert!(!history_portability_transition(
+        reconstructed.previous_turn_settings.as_ref(),
+        reconstructed.loaded_history_model_provider.as_deref(),
+        turn_context.model_info().slug.as_str(),
+        turn_context.config.model_provider_id.as_str(),
+    ));
+
+    session
+        .record_initial_history(InitialHistory::Resumed(ResumedHistory {
+            conversation_id: thread_id,
+            history: Arc::new(rollout_items),
+            rollout_path: Some(PathBuf::from("/tmp/guardian-resume.jsonl")),
+        }))
+        .await;
+
+    assert_eq!(session.previous_turn_settings().await, None);
+    assert_eq!(
+        session.loaded_history_model_provider().await.as_deref(),
+        Some("openai")
+    );
+    assert!(history_portability_transition(
+        session.previous_turn_settings().await.as_ref(),
+        session.loaded_history_model_provider().await.as_deref(),
+        turn_context.model_info().slug.as_str(),
+        "custom",
+    ));
+}
+
+#[tokio::test]
+async fn record_initial_history_resumed_session_meta_without_surviving_turn_records_portability_debt_on_provider_switch()
+ {
+    let (session, turn_context) = make_session_and_context().await;
+    let turn_context = Arc::new(turn_context);
+    let thread_id = ThreadId::default();
+    let rollout_items = vec![
+        session_meta_rollout_item(thread_id, Some("custom")),
+        RolloutItem::ResponseItem(assistant_message("guardian seed").into()),
+    ];
+
+    session
+        .record_initial_history(InitialHistory::Resumed(ResumedHistory {
+            conversation_id: thread_id,
+            history: Arc::new(rollout_items),
+            rollout_path: Some(PathBuf::from("/tmp/guardian-provider-switch.jsonl")),
+        }))
+        .await;
+
+    assert_eq!(session.previous_turn_settings().await, None);
+    assert_eq!(
+        session.loaded_history_model_provider().await.as_deref(),
+        Some("custom")
+    );
+    assert_ne!(turn_context.config.model_provider_id, "custom");
+
+    let step_context = StepContext::for_test(Arc::clone(&turn_context));
+    session
+        .record_context_updates_and_set_reference_context_item(&step_context)
+        .await
+        .expect("world state should build");
+
+    assert_eq!(
+        session
+            .reference_context_item()
+            .await
+            .expect("first turn should persist a turn context")
+            .history_portability_debt,
+        Some(true)
+    );
 }

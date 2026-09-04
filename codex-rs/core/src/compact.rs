@@ -117,6 +117,7 @@ pub(crate) async fn build_compaction_initial_context(
 pub(crate) async fn run_inline_auto_compact_task(
     sess: Arc<Session>,
     turn_context: Arc<TurnContext>,
+    portability_boundary: Option<usize>,
     initial_context_injection: InitialContextInjection,
     reason: CompactionReason,
     phase: CompactionPhase,
@@ -137,6 +138,7 @@ pub(crate) async fn run_inline_auto_compact_task(
         sess,
         turn_context,
         input,
+        portability_boundary,
         initial_context_injection,
         CompactionTrigger::Auto,
         reason,
@@ -163,6 +165,7 @@ pub(crate) async fn run_compact_task(
         sess.clone(),
         turn_context,
         input,
+        /*portability_boundary*/ None,
         InitialContextInjection::DoNotInject,
         CompactionTrigger::Manual,
         CompactionReason::UserRequested,
@@ -176,6 +179,7 @@ async fn run_compact_task_inner(
     sess: Arc<Session>,
     turn_context: Arc<TurnContext>,
     input: Vec<UserInput>,
+    portability_boundary: Option<usize>,
     initial_context_injection: InitialContextInjection,
     trigger: CompactionTrigger,
     reason: CompactionReason,
@@ -212,6 +216,7 @@ async fn run_compact_task_inner(
         Arc::clone(&sess),
         Arc::clone(&turn_context),
         input,
+        portability_boundary,
         initial_context_injection,
         compaction_metadata,
     )
@@ -247,6 +252,7 @@ async fn run_compact_task_inner_impl(
     sess: Arc<Session>,
     turn_context: Arc<TurnContext>,
     input: Vec<UserInput>,
+    portability_boundary: Option<usize>,
     initial_context_injection: InitialContextInjection,
     compaction_metadata: CompactionTurnMetadata,
 ) -> CodexResult<String> {
@@ -276,9 +282,10 @@ async fn run_compact_task_inner_impl(
 
     let compaction_response_id = loop {
         // Clone is required because of the loop
-        let turn_input = history
-            .clone()
-            .for_prompt(&turn_context.model_info().input_modalities);
+        let turn_input = history.clone().for_prompt_with_portability_boundary(
+            &turn_context.model_info().input_modalities,
+            portability_boundary,
+        );
         let turn_input_len = turn_input.len();
         let prompt = Prompt {
             input: turn_input,

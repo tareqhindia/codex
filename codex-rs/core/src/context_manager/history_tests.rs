@@ -376,6 +376,8 @@ fn reference_context_item() -> TurnContextItem {
         network: None,
         file_system_sandbox_policy: None,
         model: "gpt-test".to_string(),
+        model_provider: None,
+        history_portability_debt: None,
         comp_hash: None,
         personality: None,
         collaboration_mode: None,
@@ -2864,4 +2866,128 @@ fn text_only_items_unchanged() {
     let raw_len = serde_json::to_string(&item).unwrap().len() as i64;
 
     assert_eq!(estimated, raw_len);
+}
+
+#[test]
+fn portability_boundary_preserves_history_when_not_changed() {
+    let reasoning: ResponseItem = serde_json::from_value(serde_json::json!({
+        "type": "reasoning",
+        "id": "reasoning-old",
+        "summary": [],
+        "encrypted_content": "old-provider-ciphertext"
+    }))
+    .expect("reasoning fixture");
+
+    let compaction: ResponseItem = serde_json::from_value(serde_json::json!({
+        "type": "compaction",
+        "id": "compaction-old",
+        "encrypted_content": "old-provider-compaction"
+    }))
+    .expect("compaction fixture");
+
+    let history = create_history_with_items(vec![
+        reasoning.clone(),
+        compaction.clone(),
+        assistant_msg("answer"),
+    ]);
+
+    let prepared = history.for_prompt_with_portability_boundary(&default_input_modalities(), None);
+
+    assert_eq!(
+        prepared,
+        vec![reasoning, compaction, assistant_msg("answer")]
+    );
+}
+
+#[test]
+fn portability_boundary_sanitizes_nonportable_prior_history() {
+    let reasoning_with_summary: ResponseItem = serde_json::from_value(serde_json::json!({
+        "type": "reasoning",
+        "id": "reasoning-summary",
+        "summary": [
+            {
+                "type": "summary_text",
+                "text": "portable summary"
+            }
+        ],
+        "encrypted_content": "old-provider-ciphertext"
+    }))
+    .expect("reasoning fixture");
+
+    let empty_reasoning: ResponseItem = serde_json::from_value(serde_json::json!({
+        "type": "reasoning",
+        "id": "reasoning-empty",
+        "summary": [],
+        "encrypted_content": "old-provider-empty-ciphertext"
+    }))
+    .expect("empty reasoning fixture");
+
+    let compaction: ResponseItem = serde_json::from_value(serde_json::json!({
+        "type": "compaction",
+        "id": "compaction-old",
+        "encrypted_content": "old-provider-compaction"
+    }))
+    .expect("compaction fixture");
+
+    let history = create_history_with_items(vec![
+        reasoning_with_summary,
+        empty_reasoning,
+        compaction,
+        assistant_msg("answer"),
+    ]);
+
+    let prepared =
+        history.for_prompt_with_portability_boundary(&default_input_modalities(), Some(4));
+
+    assert_eq!(prepared.len(), 2);
+
+    match &prepared[0] {
+        ResponseItem::Reasoning {
+            summary,
+            encrypted_content,
+            ..
+        } => {
+            assert!(!summary.is_empty());
+            assert_eq!(encrypted_content, &None);
+        }
+        item => panic!("expected preserved reasoning summary, got {item:?}"),
+    }
+
+    assert_eq!(prepared[1], assistant_msg("answer"));
+}
+
+#[test]
+fn portability_boundary_preserves_current_turn_encrypted_reasoning() {
+    let prior_reasoning: ResponseItem = serde_json::from_value(serde_json::json!({
+        "type": "reasoning",
+        "id": "reasoning-prior",
+        "summary": [],
+        "encrypted_content": "old-provider-ciphertext"
+    }))
+    .expect("prior reasoning fixture");
+
+    let current_reasoning: ResponseItem = serde_json::from_value(serde_json::json!({
+        "type": "reasoning",
+        "id": "reasoning-current",
+        "summary": [],
+        "encrypted_content": "current-provider-ciphertext"
+    }))
+    .expect("current reasoning fixture");
+
+    let history = create_history_with_items(vec![
+        prior_reasoning,
+        assistant_msg("prior answer"),
+        current_reasoning.clone(),
+    ]);
+
+    // Only the first two items belong to history from before the
+    // model/provider transition. The current-turn reasoning sits after
+    // the boundary and must retain its encrypted payload.
+    let prepared =
+        history.for_prompt_with_portability_boundary(&default_input_modalities(), Some(2));
+
+    assert_eq!(
+        prepared,
+        vec![assistant_msg("prior answer"), current_reasoning]
+    );
 }

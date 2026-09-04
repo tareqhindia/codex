@@ -3231,6 +3231,10 @@ pub struct TurnContextItem {
     pub file_system_sandbox_policy: Option<RawFileSystemSandboxPolicy>,
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_portability_debt: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comp_hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub personality: Option<Personality>,
@@ -6068,6 +6072,7 @@ mod tests {
                 .expect("serializable split policy"),
             ),
             model: "gpt-5".to_string(),
+            history_portability_debt: None,
             comp_hash: None,
             personality: None,
             collaboration_mode: None,

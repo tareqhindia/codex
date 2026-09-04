@@ -32,6 +32,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
     sess: &Arc<Session>,
     step_context: &Arc<StepContext>,
     client_session: Option<&mut ModelClientSession>,
+    portability_boundary: Option<usize>,
     compaction_trace: &CompactionTraceContext,
     compaction_metadata: CompactionTurnMetadata,
     analytics_details: &mut CompactionAnalyticsDetails,
@@ -68,7 +69,10 @@ pub(super) async fn run_remote_compact_v2_attempt(
         .is_enabled()
         .then(|| history.raw_items().cloned().collect());
     let (mut input, prompt_input_metadata): (Vec<_>, Vec<_>) = history
-        .for_prompt_annotated(&turn_context.model_info().input_modalities)
+        .for_prompt_annotated_with_portability_boundary(
+            &turn_context.model_info().input_modalities,
+            portability_boundary,
+        )
         .into_iter()
         .map(|envelope| (envelope.item, envelope.metadata))
         .unzip();

@@ -280,8 +280,43 @@ mod rollout_reconstruction_tests;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PreviousTurnSettings {
     pub(crate) model: String,
+    pub(crate) model_provider: Option<String>,
     pub(crate) comp_hash: Option<String>,
     pub(crate) realtime_active: Option<bool>,
+    /// Sticky safety bit for histories containing opaque state produced by a
+    /// different model/provider runtime. While set, prior-turn opaque
+    /// reasoning/compaction state is omitted from model requests.
+    pub(crate) history_portability_debt: bool,
+}
+
+/// Detect a model/provider runtime transition that requires a portability boundary.
+///
+/// Prefer the newest surviving previous turn's provider. If that turn does not
+/// exist or did not record a provider, fall back to the loaded history's
+/// SessionMeta provider. Missing provenance stays unknown and does not invent a
+/// previous model.
+///
+/// A surviving previous turn without sticky portability debt still opens a
+/// boundary when SessionMeta's provider differs from the current provider.
+/// That covers failed or pre-debt turns that recorded the current provider
+/// while older opaque history still belongs to the loaded SessionMeta runtime.
+pub(crate) fn history_portability_transition(
+    previous_turn_settings: Option<&PreviousTurnSettings>,
+    loaded_history_model_provider: Option<&str>,
+    current_model: &str,
+    current_provider: &str,
+) -> bool {
+    let model_changed =
+        previous_turn_settings.is_some_and(|previous| previous.model != current_model);
+    let previous_provider =
+        previous_turn_settings.and_then(|previous| previous.model_provider.as_deref());
+    let provider_changed = previous_provider
+        .or(loaded_history_model_provider)
+        .is_some_and(|provider| provider != current_provider);
+    let unresolved_loaded_history_provider_changed = previous_turn_settings
+        .is_some_and(|previous| !previous.history_portability_debt)
+        && loaded_history_model_provider.is_some_and(|provider| provider != current_provider);
+    model_changed || provider_changed || unresolved_loaded_history_provider_changed
 }
 
 use crate::exec_policy::ExecPolicyUpdateError;
@@ -1408,6 +1443,8 @@ impl Session {
                 // turn/start overrides can be merged before we write model-visible context.
                 self.set_previous_turn_settings(/*previous_turn_settings*/ None)
                     .await;
+                self.set_loaded_history_model_provider(/*loaded_history_model_provider*/ None)
+                    .await;
                 None
             }
             InitialHistory::Resumed(resumed_history) => {
@@ -1546,6 +1583,7 @@ impl Session {
             retained_context,
             guardian_history,
             previous_turn_settings,
+            loaded_history_model_provider,
             reference_context_item,
             world_state_baseline,
             window_number,
@@ -1605,6 +1643,7 @@ impl Session {
                 },
             );
             state.set_previous_turn_settings(previous_turn_settings.clone());
+            state.set_loaded_history_model_provider(loaded_history_model_provider);
         }
         let prefix_tokens = if matches!(
             turn_context.config.model_auto_compact_token_limit_scope,
@@ -1673,6 +1712,19 @@ impl Session {
     ) {
         let mut state = self.state.lock().await;
         state.set_previous_turn_settings(previous_turn_settings);
+    }
+
+    async fn loaded_history_model_provider(&self) -> Option<String> {
+        let state = self.state.lock().await;
+        state.loaded_history_model_provider()
+    }
+
+    pub(crate) async fn set_loaded_history_model_provider(
+        &self,
+        loaded_history_model_provider: Option<String>,
+    ) {
+        let mut state = self.state.lock().await;
+        state.set_loaded_history_model_provider(loaded_history_model_provider);
     }
 
     pub(crate) async fn update_settings(
@@ -4276,7 +4328,21 @@ impl Session {
             let state = self.state.lock().await;
             state.reference_context_item()
         };
-        let turn_context_item = turn_context.to_turn_context_item();
+        let previous_turn_settings = self.previous_turn_settings().await;
+        let loaded_history_model_provider = self.loaded_history_model_provider().await;
+        let history_portability_debt = previous_turn_settings
+            .as_ref()
+            .is_some_and(|previous| previous.history_portability_debt)
+            || history_portability_transition(
+                previous_turn_settings.as_ref(),
+                loaded_history_model_provider.as_deref(),
+                turn_context.model_info().slug.as_str(),
+                turn_context.config.model_provider_id.as_str(),
+            );
+
+        let mut turn_context_item = turn_context.to_turn_context_item();
+        turn_context_item.history_portability_debt = history_portability_debt.then_some(true);
+
         let turn_context_changed = reference_context_item.as_ref() != Some(&turn_context_item);
         let should_inject_full_context = reference_context_item.is_none();
         let world_state = Arc::new(self.build_world_state_for_step(step_context).await?);

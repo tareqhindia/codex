@@ -342,6 +342,65 @@ impl ContextManager {
         Arc::unwrap_or_clone(self.items)
     }
 
+    /// Returns history prepared for a model/provider transition.
+    ///
+    /// Only opaque state belonging to turns before `prior_history_len` is
+    /// sanitized. Items produced during the current turn remain untouched.
+    pub(crate) fn for_prompt_with_portability_boundary(
+        self,
+        input_modalities: &[InputModality],
+        portability_boundary: Option<usize>,
+    ) -> Vec<ResponseItem> {
+        self.for_prompt_annotated_with_portability_boundary(input_modalities, portability_boundary)
+            .into_iter()
+            .map(ResponseItemEnvelope::into_item)
+            .collect()
+    }
+
+    pub(crate) fn for_prompt_annotated_with_portability_boundary(
+        mut self,
+        input_modalities: &[InputModality],
+        portability_boundary: Option<usize>,
+    ) -> Vec<ResponseItemEnvelope> {
+        if let Some(prior_history_len) = portability_boundary {
+            self.sanitize_nonportable_history_prefix(prior_history_len);
+        }
+
+        self.normalize_history(input_modalities);
+        Arc::unwrap_or_clone(self.items)
+    }
+
+    fn sanitize_nonportable_history_prefix(&mut self, prior_history_len: usize) {
+        let items = Arc::make_mut(&mut self.items);
+        let boundary = prior_history_len.min(items.len());
+
+        let mut original_index = 0usize;
+        items.retain_mut(|envelope| {
+            let in_prior_history = original_index < boundary;
+            original_index += 1;
+
+            if !in_prior_history {
+                return true;
+            }
+
+            match &mut envelope.item {
+                ResponseItem::Reasoning {
+                    summary,
+                    content,
+                    encrypted_content,
+                    ..
+                } => {
+                    *encrypted_content = None;
+
+                    !summary.is_empty()
+                        || content.as_ref().is_some_and(|content| !content.is_empty())
+                }
+                ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. } => false,
+                _ => true,
+            }
+        });
+    }
+
     /// Iterates over raw response items without exposing their history envelopes.
     pub(crate) fn raw_items(
         &self,

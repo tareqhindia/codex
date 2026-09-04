@@ -43,6 +43,8 @@ fn resume_history(
         network: None,
         file_system_sandbox_policy: None,
         model: previous_model.to_string(),
+        model_provider: None,
+        history_portability_debt: None,
         comp_hash: None,
         personality: None,
         collaboration_mode: None,

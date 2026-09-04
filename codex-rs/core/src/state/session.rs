@@ -44,6 +44,10 @@ pub(crate) struct SessionState {
     /// model/realtime handling on subsequent regular turns (including full-context
     /// reinjection after resume or `/compact`).
     previous_turn_settings: Option<PreviousTurnSettings>,
+    /// Provider that originally produced the loaded resume/fork history, when
+    /// known. Independent of `previous_turn_settings`, which only reflects the
+    /// newest surviving real user turn.
+    loaded_history_model_provider: Option<String>,
     /// Runtime accounting state for the active auto-compaction window.
     auto_compact_window: AutoCompactWindow,
     /// Startup prewarmed session prepared during session initialization.
@@ -82,6 +86,7 @@ impl SessionState {
             mcp_dependency_prompted: HashSet::new(),
             additional_context: AdditionalContextStore::default(),
             previous_turn_settings: None,
+            loaded_history_model_provider: None,
             auto_compact_window: AutoCompactWindow::new_with_ids(auto_compact_window_ids),
             startup_prewarm: None,
             shell_snapshot_prewarm: None,
@@ -110,6 +115,17 @@ impl SessionState {
         previous_turn_settings: Option<PreviousTurnSettings>,
     ) {
         self.previous_turn_settings = previous_turn_settings;
+    }
+
+    pub(crate) fn loaded_history_model_provider(&self) -> Option<String> {
+        self.loaded_history_model_provider.clone()
+    }
+
+    pub(crate) fn set_loaded_history_model_provider(
+        &mut self,
+        loaded_history_model_provider: Option<String>,
+    ) {
+        self.loaded_history_model_provider = loaded_history_model_provider;
     }
 
     pub(crate) fn set_next_turn_is_first(&mut self, value: bool) {

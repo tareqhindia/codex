@@ -3781,6 +3781,8 @@ async fn record_initial_history_forked_hydrates_previous_turn_settings() {
         network: None,
         file_system_sandbox_policy: None,
         model: previous_model.to_string(),
+        model_provider: None,
+        history_portability_debt: None,
         comp_hash: None,
         personality: turn_context.personality(),
         collaboration_mode: Some(turn_context.collaboration_mode()),
@@ -3838,8 +3840,10 @@ async fn record_initial_history_forked_hydrates_previous_turn_settings() {
         session.previous_turn_settings().await,
         Some(PreviousTurnSettings {
             model: previous_model.to_string(),
+            model_provider: None,
             comp_hash: None,
             realtime_active: Some(turn_context.realtime_active),
+            history_portability_debt: false,
         })
     );
     assert_eq!(raw_history_items(&history), Vec::<ResponseItem>::new());
@@ -3882,8 +3886,10 @@ async fn thread_rollback_drops_last_turn_from_history() {
     sess.persist_rollout_items(&rollout_items).await;
     sess.set_previous_turn_settings(Some(PreviousTurnSettings {
         model: "stale-model".to_string(),
+        model_provider: None,
         comp_hash: None,
         realtime_active: Some(tc.realtime_active),
+        history_portability_debt: false,
     }))
     .await;
     {
@@ -4074,8 +4080,10 @@ async fn thread_rollback_recomputes_previous_turn_settings_and_reference_context
     .await;
     sess.set_previous_turn_settings(Some(PreviousTurnSettings {
         model: "stale-model".to_string(),
+        model_provider: None,
         comp_hash: None,
         realtime_active: None,
+        history_portability_debt: false,
     }))
     .await;
 
@@ -4091,8 +4099,10 @@ async fn thread_rollback_recomputes_previous_turn_settings_and_reference_context
         sess.previous_turn_settings().await,
         Some(PreviousTurnSettings {
             model: tc.model_info().slug.clone(),
+            model_provider: None,
             comp_hash: None,
             realtime_active: Some(tc.realtime_active),
+            history_portability_debt: false,
         })
     );
     assert_eq!(
@@ -4213,6 +4223,8 @@ async fn thread_rollback_restores_cleared_reference_context_item_after_compactio
         RolloutItem::TurnContext(TurnContextItem {
             turn_id: Some(rolled_back_turn_id.clone()),
             model: "rolled-back-model".to_string(),
+            model_provider: None,
+            history_portability_debt: None,
             comp_hash: None,
             ..first_context_item.clone()
         }),
@@ -10444,8 +10456,10 @@ async fn build_initial_context_restates_realtime_start_when_reference_context_is
     turn_context.realtime_active = true;
     let previous_turn_settings = PreviousTurnSettings {
         model: turn_context.model_info().slug.clone(),
+        model_provider: None,
         comp_hash: None,
         realtime_active: Some(true),
+        history_portability_debt: false,
     };
 
     session
@@ -10770,8 +10784,10 @@ async fn build_initial_context_prepends_model_switch_message() {
     let (session, turn_context) = make_session_and_context().await;
     let previous_turn_settings = PreviousTurnSettings {
         model: "previous-regular-model".to_string(),
+        model_provider: None,
         comp_hash: None,
         realtime_active: None,
+        history_portability_debt: false,
     };
 
     session
@@ -10824,8 +10840,10 @@ async fn record_context_updates_and_set_reference_context_item_persists_full_rei
     session
         .set_previous_turn_settings(Some(PreviousTurnSettings {
             model: previous_context.model_info().slug.clone(),
+            model_provider: None,
             comp_hash: None,
             realtime_active: Some(previous_context.realtime_active),
+            history_portability_debt: false,
         }))
         .await;
     let turn_context = Arc::new(turn_context);
@@ -11308,6 +11326,8 @@ async fn legacy_compaction_retains_only_the_selected_step(first_attempt: FirstAt
         Arc::clone(&primary),
         Some(Arc::clone(&fallback)),
         Arc::new(OnceLock::new()),
+        /*portability_boundary*/ None,
+        None,
         InitialContextInjection::DoNotInject,
         CompactionReason::ModelDownshift,
         CompactionPhase::PreTurn,
@@ -11369,8 +11389,10 @@ async fn interrupting_compaction_fallback_retains_last_known_step_context() {
     session
         .set_previous_turn_settings(Some(PreviousTurnSettings {
             model: "gpt-5.4".to_string(),
+            model_provider: None,
             comp_hash: Some("old".to_string()),
             realtime_active: Some(turn.realtime_active),
+            history_portability_debt: false,
         }))
         .await;
     session

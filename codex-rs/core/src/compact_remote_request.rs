@@ -24,6 +24,7 @@ pub(super) async fn run_remote_compact_attempt(
     sess: &Arc<Session>,
     step_context: &Arc<StepContext>,
     turn_state: Option<Arc<OnceLock<String>>>,
+    portability_boundary: Option<usize>,
     compaction_trace: &CompactionTraceContext,
     compaction_metadata: CompactionTurnMetadata,
     analytics_details: &mut CompactionAnalyticsDetails,
@@ -58,7 +59,10 @@ pub(super) async fn run_remote_compact_attempt(
     let trace_input_history = compaction_trace
         .is_enabled()
         .then(|| history.raw_items().cloned().collect());
-    let prompt_input = history.for_prompt(&turn_context.model_info().input_modalities);
+    let prompt_input = history.for_prompt_with_portability_boundary(
+        &turn_context.model_info().input_modalities,
+        portability_boundary,
+    );
     let tool_router = &step_context.tool_router;
     let prompt = Prompt {
         input: prompt_input,

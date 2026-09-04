@@ -172,31 +172,78 @@ pub(crate) async fn run_turn(
 
     let mut client_session =
         prewarmed_client_session.unwrap_or_else(|| sess.services.model_client.new_session());
+    // Capture the previous runtime and the history boundary before any pre-turn
+    // compaction can replace history. Opaque reasoning/compaction state before
+    // this boundary may not be portable across model/provider transitions.
+    let previous_turn_settings = sess.previous_turn_settings().await;
+    let loaded_history_model_provider = sess.loaded_history_model_provider().await;
+    let initial_history_len = sess.clone_history().await.annotated_items().len();
+    let mut portability_boundary = crate::session::history_portability_transition(
+        previous_turn_settings.as_ref(),
+        loaded_history_model_provider.as_deref(),
+        turn_context.model_info().slug.as_str(),
+        turn_context.config.model_provider_id.as_str(),
+    )
+    .then_some(initial_history_len);
+
+    // A runtime transition starts portability debt. Once debt exists, every
+    // subsequent turn uses the complete pre-turn history as its boundary.
+    // This deliberately strips opaque state from all prior turns rather than
+    // trying to infer ownership of legacy encrypted items.
+    let history_portability_changed = portability_boundary.is_some();
+    let history_portability_debt = previous_turn_settings
+        .as_ref()
+        .is_some_and(|previous| previous.history_portability_debt)
+        || history_portability_changed;
+
+    if history_portability_debt {
+        portability_boundary = Some(sess.clone_history().await.annotated_items().len());
+    }
+
     // TODO(ccunningham): Pre-turn compaction runs before context updates and the
     // new user message are recorded. Estimate pending incoming items (context
     // diffs/full reinjection + user input) and trigger compaction preemptively
     // when they would push the thread over the compaction threshold.
-    if let Err(err) = run_pre_sampling_compact(
+    let pre_sampling_compact_outcome = match run_pre_sampling_compact(
         &sess,
         &turn_context,
         &mut client_session,
+        portability_boundary,
         &cancellation_token,
     )
     .await
     {
-        if matches!(err.details(), CodexErrorDetails::TurnAborted) {
-            run_hooks_and_record_inputs(&sess, &turn_context, &input, PersistContext::Standard)
+        Ok(outcome) => outcome,
+        Err(err) => {
+            if matches!(err.details(), CodexErrorDetails::TurnAborted) {
+                run_hooks_and_record_inputs(&sess, &turn_context, &input, PersistContext::Standard)
+                    .await;
+                return Err(err);
+            }
+            if matches!(err.details(), CodexErrorDetails::ToolCollision(_)) {
+                return Err(err);
+            }
+            let error = err.to_codex_protocol_error();
+            sess.emit_turn_error_lifecycle(turn_context.as_ref(), error.clone())
                 .await;
-            return Err(err);
+            error!("Failed to run pre-sampling compact");
+            return Ok(None);
         }
-        if matches!(err.details(), CodexErrorDetails::ToolCollision(_)) {
-            return Err(err);
+    };
+    match pre_sampling_compact_outcome {
+        PreSamplingCompactionOutcome::Unchanged => {}
+        PreSamplingCompactionOutcome::ReplacedByPreviousRuntime => {
+            if portability_boundary.is_some() {
+                portability_boundary = Some(sess.clone_history().await.annotated_items().len());
+            }
         }
-        let error = err.to_codex_protocol_error();
-        sess.emit_turn_error_lifecycle(turn_context.as_ref(), error.clone())
-            .await;
-        error!("Failed to run pre-sampling compact");
-        return Ok(None);
+        PreSamplingCompactionOutcome::ReplacedByCurrentRuntime => {
+            if history_portability_debt {
+                portability_boundary = Some(sess.clone_history().await.annotated_items().len());
+            } else {
+                portability_boundary = None;
+            }
+        }
     }
 
     let user_input = turn_user_input(&input);
@@ -287,6 +334,7 @@ pub(crate) async fn run_turn(
         return Ok(None);
     }
     let mut can_drain_pending_input = input.is_empty();
+
     if run_hooks_and_record_inputs(&sess, &turn_context, &input, PersistContext::TurnStart).await {
         return Ok(None);
     }
@@ -304,8 +352,10 @@ pub(crate) async fn run_turn(
         .await;
     sess.set_previous_turn_settings(Some(PreviousTurnSettings {
         model: turn_context.model_info().slug.clone(),
+        model_provider: Some(turn_context.config.model_provider_id.clone()),
         comp_hash: turn_context.model_info().comp_hash.clone(),
         realtime_active: Some(turn_context.realtime_active),
+        history_portability_debt,
     }))
     .await;
     for response_item in injection_items {
@@ -417,7 +467,10 @@ pub(crate) async fn run_turn(
             let sampling_request_input: Vec<ResponseItem> = async {
                 sess.clone_history()
                     .await
-                    .for_prompt(&step_context.settings.model_info.input_modalities)
+                    .for_prompt_with_portability_boundary(
+                        &step_context.settings.model_info.input_modalities,
+                        portability_boundary,
+                    )
             }
             .instrument(trace_span!("run_turn.prepare_sampling_request_input"))
             .await;
@@ -433,6 +486,7 @@ pub(crate) async fn run_turn(
                 &mut client_session,
                 &responses_metadata,
                 sampling_request_input,
+                portability_boundary,
                 cancellation_token.child_token(),
             )
             .await
@@ -520,6 +574,7 @@ pub(crate) async fn run_turn(
                         Arc::clone(&step_context),
                         /*fallback_step_context*/ None,
                         &mut client_session,
+                        portability_boundary,
                         InitialContextInjection::BeforeLastUserMessage {
                             world_state: Arc::clone(&world_state),
                             step_context: Arc::clone(&step_context),
@@ -536,6 +591,12 @@ pub(crate) async fn run_turn(
                         sess.emit_turn_error_lifecycle(turn_context.as_ref(), error.clone())
                             .await;
                         return Ok(None);
+                    }
+                    if history_portability_debt {
+                        portability_boundary =
+                            Some(sess.clone_history().await.annotated_items().len());
+                    } else {
+                        portability_boundary = None;
                     }
                     if run_pending_session_start_hooks(&sess, &turn_context).await {
                         return Ok(None);
@@ -1085,20 +1146,42 @@ async fn track_turn_resolved_config_analytics(
         });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreSamplingCompactionOutcome {
+    Unchanged,
+    ReplacedByPreviousRuntime,
+    ReplacedByCurrentRuntime,
+}
+
 #[instrument(level = "trace", skip_all)]
 async fn run_pre_sampling_compact(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     client_session: &mut ModelClientSession,
+    portability_boundary: Option<usize>,
     cancellation_token: &CancellationToken,
-) -> CodexResult<()> {
-    maybe_run_previous_model_inline_compact(sess, turn_context, client_session, cancellation_token)
-        .await?;
+) -> CodexResult<PreSamplingCompactionOutcome> {
+    let compacted_with_previous_runtime = maybe_run_previous_model_inline_compact(
+        sess,
+        turn_context,
+        client_session,
+        cancellation_token,
+    )
+    .await?;
     let token_status =
         super::context_window::context_window_token_status(sess.as_ref(), turn_context.as_ref())
             .await;
     // Compact if the configured auto-compaction budget or usable context window is exhausted.
     if token_status.token_limit_reached {
+        // A previous-runtime compaction replaced history, so the original index boundary is no
+        // longer valid. If this turn is crossing a portability boundary, the entire replacement
+        // history is now prior-runtime history from the current runtime's perspective.
+        let current_runtime_boundary =
+            if compacted_with_previous_runtime && portability_boundary.is_some() {
+                Some(sess.clone_history().await.annotated_items().len())
+            } else {
+                portability_boundary
+            };
         // Pre-turn compaction runs before run_turn creates the normal sampling step.
         let step_context = sess
             .capture_step_context(Arc::clone(turn_context), cancellation_token)
@@ -1108,13 +1191,20 @@ async fn run_pre_sampling_compact(
             step_context,
             /*fallback_step_context*/ None,
             client_session,
+            current_runtime_boundary,
             InitialContextInjection::DoNotInject,
             CompactionReason::ContextLimit,
             CompactionPhase::PreTurn,
         )
         .await?;
+        return Ok(PreSamplingCompactionOutcome::ReplacedByCurrentRuntime);
     }
-    Ok(())
+
+    if compacted_with_previous_runtime {
+        Ok(PreSamplingCompactionOutcome::ReplacedByPreviousRuntime)
+    } else {
+        Ok(PreSamplingCompactionOutcome::Unchanged)
+    }
 }
 
 /// Returns true only when both turns declare compaction compatibility hashes and they differ.
@@ -1159,10 +1249,21 @@ async fn maybe_run_previous_model_inline_compact(
     turn_context: &Arc<TurnContext>,
     client_session: &mut ModelClientSession,
     cancellation_token: &CancellationToken,
-) -> CodexResult<()> {
+) -> CodexResult<bool> {
     let Some(previous_turn_settings) = sess.previous_turn_settings().await else {
-        return Ok(());
+        return Ok(false);
     };
+
+    // `with_model` retains the active provider. After a provider transition it would combine
+    // the previous model with the current provider instead of reconstructing the previous runtime.
+    if previous_turn_settings
+        .model_provider
+        .as_deref()
+        .is_some_and(|provider| provider != turn_context.config.model_provider_id)
+    {
+        return Ok(false);
+    }
+
     let should_compact_for_comp_hash_change = comp_hash_changed(
         previous_turn_settings.comp_hash.as_deref(),
         turn_context.model_info().comp_hash.as_deref(),
@@ -1190,19 +1291,20 @@ async fn maybe_run_previous_model_inline_compact(
             step_context,
             fallback_step_context,
             client_session,
+            /*portability_boundary*/ None,
             InitialContextInjection::DoNotInject,
             CompactionReason::CompHashChanged,
             CompactionPhase::PreTurn,
         )
         .await?;
-        return Ok(());
+        return Ok(true);
     }
 
     let Some(old_context_window) = previous_model_turn_context.model_context_window() else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(new_context_window) = turn_context.model_context_window() else {
-        return Ok(());
+        return Ok(false);
     };
     let active_context_tokens = sess.get_total_token_usage().await;
     let previous_model_limit_reached = match turn_context
@@ -1238,13 +1340,15 @@ async fn maybe_run_previous_model_inline_compact(
             step_context,
             fallback_step_context,
             client_session,
+            /*portability_boundary*/ None,
             InitialContextInjection::DoNotInject,
             CompactionReason::ModelDownshift,
             CompactionPhase::PreTurn,
         )
         .await?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 #[instrument(
@@ -1257,6 +1361,7 @@ async fn run_auto_compact(
     step_context: Arc<StepContext>,
     fallback_step_context: Option<Arc<StepContext>>,
     client_session: &mut ModelClientSession,
+    portability_boundary: Option<usize>,
     initial_context_injection: InitialContextInjection,
     reason: CompactionReason,
     phase: CompactionPhase,
@@ -1292,6 +1397,8 @@ async fn run_auto_compact(
                 step_context,
                 fallback_step_context,
                 client_session,
+                portability_boundary,
+                portability_boundary,
                 initial_context_injection,
                 reason,
                 phase,
@@ -1309,6 +1416,8 @@ async fn run_auto_compact(
                 step_context,
                 fallback_step_context,
                 client_session.turn_state(),
+                portability_boundary,
+                portability_boundary,
                 initial_context_injection,
                 reason,
                 phase,
@@ -1324,6 +1433,7 @@ async fn run_auto_compact(
             run_inline_auto_compact_task(
                 Arc::clone(sess),
                 Arc::clone(turn_context),
+                portability_boundary,
                 initial_context_injection,
                 reason,
                 phase,
@@ -1423,6 +1533,7 @@ async fn run_sampling_request(
     client_session: &mut ModelClientSession,
     responses_metadata: &CodexResponsesMetadata,
     input: Vec<ResponseItem>,
+    portability_boundary: Option<usize>,
     cancellation_token: CancellationToken,
 ) -> CodexResult<(SamplingRequestResult, Vec<ResponseItem>)> {
     let turn_context = Arc::clone(&step_context.turn);
@@ -1449,7 +1560,10 @@ async fn run_sampling_request(
         } else {
             sess.clone_history()
                 .await
-                .for_prompt(&step_context.settings.model_info.input_modalities)
+                .for_prompt_with_portability_boundary(
+                    &step_context.settings.model_info.input_modalities,
+                    portability_boundary,
+                )
         };
         let mut prompt_input = prompt_input;
         if let Some(executed_tool_calls) = sess.services.executed_tool_calls.as_ref()

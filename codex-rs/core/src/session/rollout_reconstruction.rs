@@ -13,6 +13,10 @@ pub(super) struct RolloutReconstruction {
     pub(super) retained_context: codex_history::RetainedContext,
     pub(super) guardian_history: Option<codex_history::GuardianHistoryCheckpoint>,
     pub(super) previous_turn_settings: Option<PreviousTurnSettings>,
+    /// Provider recorded on SessionMeta for the loaded resume/fork history.
+    /// Independent of `previous_turn_settings`, which only reflects the newest
+    /// surviving real user turn.
+    pub(super) loaded_history_model_provider: Option<String>,
     pub(super) reference_context_item: Option<TurnContextItem>,
     pub(super) world_state_baseline: Option<WorldStateSnapshot>,
     pub(super) window_number: u64,
@@ -156,6 +160,10 @@ impl Session {
                 _ => None,
             })
         };
+        let session_model_provider = rollout_items.iter().find_map(|item| match item {
+            RolloutItem::SessionMeta(session_meta) => session_meta.meta.model_provider.clone(),
+            _ => None,
+        });
         let mut base_compaction = None;
         let mut previous_turn_settings = None;
         let mut reference_context_item = TurnReferenceContextItem::NeverSet;
@@ -250,8 +258,13 @@ impl Session {
                     ) {
                         active_segment.previous_turn_settings = Some(PreviousTurnSettings {
                             model: ctx.model.clone(),
+                            model_provider: ctx
+                                .model_provider
+                                .clone()
+                                .or_else(|| session_model_provider.clone()),
                             comp_hash: ctx.comp_hash.clone(),
                             realtime_active: ctx.realtime_active,
+                            history_portability_debt: ctx.history_portability_debt.unwrap_or(false),
                         });
                         if matches!(
                             active_segment.reference_context_item,
@@ -466,6 +479,7 @@ impl Session {
             guardian_history: history.guardian_history_checkpoint(),
             history: history.into_annotated_items(),
             previous_turn_settings,
+            loaded_history_model_provider: session_model_provider,
             reference_context_item,
             world_state_baseline,
             window_number: window.number,
