@@ -1,0 +1,226 @@
+name: Rescue Windows - combined candidate
+
+on:
+  push:
+    branches: ['rescue/combined-926-*']
+    paths: ['rescue/combined.patch', '.github/workflows/rescue-windows.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rescue-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-test:
+    if: github.repository == 'tareqhindia/codex' && github.event.repository.private == false
+    runs-on: windows-2025
+    timeout-minutes: 350
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_PROFILE_DEV_SPLIT_DEBUGINFO: 'off'
+      CARGO_PROFILE_TEST_SPLIT_DEBUGINFO: 'off'
+      LIBSQLITE3_FLAGS: SQLITE_DISABLE_INTRINSIC
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Enable long paths on the hosted runner only
+        run: git config --global core.longpaths true
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Preserve candidate patch before checking out the pinned source
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidatePatch = Join-Path $env:RUNNER_TEMP 'combined.patch'
+          Copy-Item -LiteralPath rescue/combined.patch -Destination $candidatePatch
+          $hash = (Get-FileHash -LiteralPath $candidatePatch -Algorithm SHA256).Hash.ToLowerInvariant()
+          "RESCUE_PATCH=$candidatePatch" >> $env:GITHUB_ENV
+          "RESCUE_PATCH_SHA256=$hash" >> $env:GITHUB_ENV
+          "RESCUE_BUNDLE_COMMIT=$env:GITHUB_SHA" >> $env:GITHUB_ENV
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: 926c1d1cd477e777109a91e126f10abc5dc0e1a4
+          persist-credentials: false
+
+      - name: Apply candidate and configure short isolated build paths
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -ne '926c1d1cd477e777109a91e126f10abc5dc0e1a4') { throw 'Wrong base commit' }
+          git apply --check -- $env:RESCUE_PATCH
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate patch does not match pinned source' }
+          git apply --index -- $env:RESCUE_PATCH
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate patch failed' }
+          $volume = Get-PSDrive -PSProvider FileSystem | Sort-Object Free -Descending | Select-Object -First 1
+          if ($volume.Free -lt 20GB) { throw 'Build requires at least 20 GiB free on one hosted-runner volume' }
+          $buildRoot = Join-Path $volume.Root 'codex-rescue-ci'
+          $target = Join-Path $buildRoot 't'
+          $temp = Join-Path $buildRoot 'tmp'
+          New-Item -ItemType Directory -Force -Path $target,$temp,rescue-evidence | Out-Null
+          "CARGO_TARGET_DIR=$target" >> $env:GITHUB_ENV
+          "TEMP=$temp" >> $env:GITHUB_ENV
+          "TMP=$temp" >> $env:GITHUB_ENV
+          @{
+            base = (git rev-parse HEAD)
+            bundle = $env:RESCUE_BUNDLE_COMMIT
+            patchSha256 = $env:RESCUE_PATCH_SHA256
+            runner = $env:RUNNER_NAME
+            target = $target
+            buildJobs = 1
+            incremental = 0
+            liveProvidersTested = $false
+            desktopUiTested = $false
+          } | ConvertTo-Json | Set-Content rescue-evidence/identity.json -Encoding utf8
+          git diff HEAD --binary --output=rescue-evidence/input-source.patch
+          git diff --check
+          if ($LASTEXITCODE -ne 0) { throw 'Patch whitespace check failed' }
+          $monitorScript = @'
+          param([string]$Evidence, [string]$BuildRoot)
+          while (-not (Test-Path -LiteralPath (Join-Path $Evidence 'stop-monitor'))) {
+            $os = Get-CimInstance Win32_OperatingSystem
+            $drive = Get-PSDrive -PSProvider FileSystem | Where-Object { $BuildRoot.StartsWith($_.Root) } | Select-Object -First 1
+            [ordered]@{
+              utc = [DateTime]::UtcNow.ToString('o')
+              freeRamBytes = [int64]$os.FreePhysicalMemory * 1024
+              freeVirtualBytes = [int64]$os.FreeVirtualMemory * 1024
+              freeDiskBytes = [int64]$drive.Free
+              rustProcesses = @(Get-Process rustc,cargo,link,lld-link -ErrorAction SilentlyContinue | ForEach-Object {
+                @{ name = $_.ProcessName; workingSetBytes = $_.WorkingSet64 }
+              })
+            } | ConvertTo-Json -Depth 4 -Compress | Add-Content (Join-Path $Evidence 'resources.jsonl') -Encoding utf8
+            Start-Sleep -Seconds 15
+          }
+          '@
+          $monitorPath = Join-Path $env:RUNNER_TEMP 'rescue-monitor.ps1'
+          $monitorScript | Set-Content -LiteralPath $monitorPath -Encoding utf8
+          $evidence = (Resolve-Path rescue-evidence).Path
+          $arguments = @('-NoProfile','-File', ('"' + $monitorPath + '"'), '-Evidence', ('"' + $evidence + '"'), '-BuildRoot', ('"' + $buildRoot + '"'))
+          Start-Process pwsh -ArgumentList $arguments -WindowStyle Hidden | Out-Null
+
+      - name: Restore build dependencies from this experimental branch
+        id: rescue-cache
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        with:
+          path: |
+            ${{ env.CARGO_TARGET_DIR }}
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: rescue-msvc-195-nodebug-${{ hashFiles('codex-rs/Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            rescue-msvc-195-nodebug-${{ hashFiles('codex-rs/Cargo.lock') }}-
+
+      - uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582 # 1.95.0
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - uses: facebook/install-dotslash@1e4e7b3e07eaca387acb98f1d4720e0bee8dbb6a # v2
+      - uses: taiki-e/install-action@44c6d64aa62cd779e873306675c7a58e86d6d532 # v2.62.49
+        with:
+          tool: just@1.51.0,cargo-nextest,uv
+
+      - uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: x86_64-pc-windows-msvc
+      - uses: ./.github/actions/setup-msvc-env
+        with:
+          target: x86_64-pc-windows-msvc
+
+      - name: Format and regenerate config schema on the server
+        run: |
+          just fmt *>&1 | Tee-Object rescue-evidence/format.log
+          if ($LASTEXITCODE -ne 0) { throw 'Formatting failed' }
+          just write-config-schema *>&1 | Tee-Object rescue-evidence/schema.log
+          if ($LASTEXITCODE -ne 0) { throw 'Config schema generation failed' }
+          @'
+
+          [[profile.local.overrides]]
+          filter = 'test(turn_guard_) | test(provider_selection_)'
+          slow-timeout = { period = "60s", terminate-after = 10 }
+          retries = 0
+          '@ | Add-Content codex-rs/.config/nextest.toml
+
+      - name: Scoped lint fixes before testing and building
+        run: |
+          just fix -p codex-core -p codex-app-server -p codex-model-provider -p codex-model-provider-info -p codex-api *>&1 | Tee-Object rescue-evidence/clippy-fix.log
+          if ($LASTEXITCODE -ne 0) { throw 'Scoped lint fixes failed' }
+
+      - name: Combined fix tests - synthetic requests only
+        run: |
+          just test -p codex-core -p codex-app-server -p codex-model-provider-info -p codex-model-provider -p codex-api --test-threads 1 -E 'test(turn_guard_) | test(provider_selection_)' *>&1 | Tee-Object rescue-evidence/combined-tests.log
+          if ($LASTEXITCODE -ne 0) { throw 'Combined fix tests failed' }
+
+      - name: Compact, portability and Retry regressions
+        run: |
+          just test -p codex-core -p codex-app-server -p codex-model-provider-info -p codex-model-provider -p codex-api --test-threads 1 -E 'test(compact) | test(portability) | test(retry) | test(reconnect) | test(thread_settings_update)' *>&1 | Tee-Object rescue-evidence/regressions.log
+          if ($LASTEXITCODE -ne 0) { throw 'Regression tests failed' }
+
+      - name: Build one Windows candidate using the same dependency cache
+        working-directory: codex-rs
+        run: |
+          cargo build --locked --target x86_64-pc-windows-msvc --bin codex --bin codex-app-server --bin codex-code-mode-host --bin codex-command-runner --bin codex-windows-sandbox-setup --timings *>&1 | Tee-Object ../rescue-evidence/build.log
+          if ($LASTEXITCODE -ne 0) { throw 'Windows build failed' }
+          & "$env:CARGO_TARGET_DIR/x86_64-pc-windows-msvc/debug/codex.exe" --version *>&1 | Tee-Object ../rescue-evidence/version.log
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate cannot start' }
+
+      - name: Scoped lint validation and final source evidence
+        run: |
+          just clippy -p codex-core -p codex-app-server -p codex-model-provider -p codex-model-provider-info -p codex-api *>&1 | Tee-Object rescue-evidence/clippy.log
+          if ($LASTEXITCODE -ne 0) { throw 'Scoped lint failed' }
+          # Do not silently ship an executable built from different source.
+          git diff HEAD --binary --output=rescue-evidence/cloud-final.patch
+          git status --short | Set-Content rescue-evidence/source-status.txt -Encoding utf8
+          Get-FileHash rescue-evidence/cloud-final.patch -Algorithm SHA256 | Select-Object Hash | ConvertTo-Json | Set-Content rescue-evidence/source-hash.json -Encoding utf8
+          Get-FileHash -Algorithm SHA256 -Path "$env:CARGO_TARGET_DIR/x86_64-pc-windows-msvc/debug/*.exe" | Select-Object Path,Hash | ConvertTo-Json | Set-Content rescue-evidence/binaries.json -Encoding utf8
+          'CLOUD_GATE=passed_synthetic_only' >> $env:GITHUB_ENV
+
+      - name: Save compiled dependencies even after a failed test
+        if: always() && steps.rescue-cache.outcome == 'success'
+        uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        with:
+          path: |
+            ${{ env.CARGO_TARGET_DIR }}
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ steps.rescue-cache.outputs.cache-primary-key }}
+
+      - name: Stop resource recorder
+        if: always()
+        run: |
+          if (Test-Path rescue-evidence) { New-Item -ItemType File -Force rescue-evidence/stop-monitor | Out-Null }
+
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        if: always()
+        with:
+          name: rescue-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            rescue-evidence/
+            ${{ env.CARGO_TARGET_DIR }}/nextest/**/junit.xml
+          retention-days: 7
+          if-no-files-found: warn
+
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        if: success() && env.CLOUD_GATE == 'passed_synthetic_only'
+        with:
+          name: rescue-windows-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/codex.exe
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/codex-app-server.exe
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/codex-code-mode-host.exe
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/codex-command-runner.exe
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/codex-windows-sandbox-setup.exe
+          retention-days: 7
+          if-no-files-found: error
