@@ -1,16 +1,20 @@
 diff --git a/codex-rs/app-server/src/message_processor.rs b/codex-rs/app-server/src/message_processor.rs
-index e838e57..416d703 100644
+index e838e57..e04a422 100644
 --- a/codex-rs/app-server/src/message_processor.rs
 +++ b/codex-rs/app-server/src/message_processor.rs
-@@ -1126,7 +1126,14 @@ impl MessageProcessor {
+@@ -1126,7 +1126,18 @@ impl MessageProcessor {
                  .model_provider_capabilities_read()
                  .await
                  .map(|response| Some(response.into())),
 -            ClientRequest::ThreadStart { params, .. } => {
 +            ClientRequest::ThreadStart { mut params, .. } => {
-+                if let Some((provider, model)) = params.model.as_deref()
++                if let Some((provider, model)) = params
++                    .model
++                    .as_deref()
 +                    .map(crate::request_processors::provider_selection::decode)
-+                    .transpose()?.flatten().map(|(provider, model)| (provider.to_owned(), model.to_owned()))
++                    .transpose()?
++                    .flatten()
++                    .map(|(provider, model)| (provider.to_owned(), model.to_owned()))
 +                {
 +                    params.model_provider = Some(provider);
 +                    params.model = Some(model);
@@ -18,15 +22,19 @@ index e838e57..416d703 100644
                  self.thread_processor
                      .thread_start(
                          request_id.clone(),
-@@ -1149,7 +1156,14 @@ impl MessageProcessor {
+@@ -1149,7 +1160,18 @@ impl MessageProcessor {
                  }
                  Ok(response)
              }
 -            ClientRequest::ThreadResume { params, .. } => {
 +            ClientRequest::ThreadResume { mut params, .. } => {
-+                if let Some((provider, model)) = params.model.as_deref()
++                if let Some((provider, model)) = params
++                    .model
++                    .as_deref()
 +                    .map(crate::request_processors::provider_selection::decode)
-+                    .transpose()?.flatten().map(|(provider, model)| (provider.to_owned(), model.to_owned()))
++                    .transpose()?
++                    .flatten()
++                    .map(|(provider, model)| (provider.to_owned(), model.to_owned()))
 +                {
 +                    params.model_provider = Some(provider);
 +                    params.model = Some(model);
@@ -34,7 +42,7 @@ index e838e57..416d703 100644
                  self.thread_processor
                      .thread_resume(
                          request_id.clone(),
-@@ -1257,10 +1271,21 @@ impl MessageProcessor {
+@@ -1257,10 +1279,32 @@ impl MessageProcessor {
              ClientRequest::ThreadSectionDelete { params, .. } => {
                  self.thread_processor.thread_section_delete(params).await
              }
@@ -43,15 +51,26 @@ index e838e57..416d703 100644
 -                    .thread_settings_update(&request_id, params)
 -                    .await
 +            ClientRequest::ThreadSettingsUpdate { mut params, .. } => {
-+                if let Some((provider, model)) = crate::request_processors::provider_selection::normalize(
-+                    &mut params.model, &mut params.collaboration_mode,
-+                )?
++                if let Some((provider, model)) =
++                    crate::request_processors::provider_selection::normalize(
++                        &mut params.model,
++                        &mut params.collaboration_mode,
++                    )?
 +                {
-+                    let permit = self.thread_processor.select_provider_model(
-+                        &request_id, &params.thread_id, &provider, &model,
-+                        app_server_client_name.clone(), client_version.clone(),
-+                    ).await?;
-+                    self.turn_processor.thread_settings_update(&request_id, params, Some(permit)).await
++                    let permit = self
++                        .thread_processor
++                        .select_provider_model(
++                            &request_id,
++                            &params.thread_id,
++                            &provider,
++                            &model,
++                            app_server_client_name.clone(),
++                            client_version.clone(),
++                        )
++                        .await?;
++                    self.turn_processor
++                        .thread_settings_update(&request_id, params, Some(permit))
++                        .await
 +                } else {
 +                    self.turn_processor
 +                        .thread_settings_update(&request_id, params, /*runtime_permit*/ None)
@@ -60,20 +79,32 @@ index e838e57..416d703 100644
              }
              ClientRequest::ThreadMemoryModeSet { params, .. } => {
                  self.thread_processor.thread_memory_mode_set(params).await
-@@ -1459,13 +1484,22 @@ impl MessageProcessor {
+@@ -1459,13 +1503,34 @@ impl MessageProcessor {
                      .mock_experimental_method(params)
                      .await
              }
 -            ClientRequest::TurnStart { params, .. } => {
 +            ClientRequest::TurnStart { mut params, .. } => {
-+                let runtime_permit = if let Some((provider, model)) = crate::request_processors::provider_selection::normalize(
-+                    &mut params.model, &mut params.collaboration_mode,
-+                )? {
-+                    Some(self.thread_processor.select_provider_model(
-+                        &request_id, &params.thread_id, &provider, &model,
-+                        app_server_client_name.clone(), client_version.clone(),
-+                    ).await?)
-+                } else { None };
++                let runtime_permit = if let Some((provider, model)) =
++                    crate::request_processors::provider_selection::normalize(
++                        &mut params.model,
++                        &mut params.collaboration_mode,
++                    )? {
++                    Some(
++                        self.thread_processor
++                            .select_provider_model(
++                                &request_id,
++                                &params.thread_id,
++                                &provider,
++                                &model,
++                                app_server_client_name.clone(),
++                                client_version.clone(),
++                            )
++                            .await?,
++                    )
++                } else {
++                    None
++                };
                  self.turn_processor
                      .turn_start(
                          request_id.clone(),
@@ -85,17 +116,17 @@ index e838e57..416d703 100644
                      .await
              }
 diff --git a/codex-rs/app-server/src/request_processors.rs b/codex-rs/app-server/src/request_processors.rs
-index 4b22aca..5db48e9 100644
+index 4b22aca..b83d684 100644
 --- a/codex-rs/app-server/src/request_processors.rs
 +++ b/codex-rs/app-server/src/request_processors.rs
-@@ -539,6 +539,7 @@ mod account_processor;
- mod apps_processor;
- mod bedrock_auth;
- mod catalog_processor;
+@@ -556,6 +556,7 @@ mod persisted_resume_settings;
+ mod plugins;
+ mod process_exec_processor;
+ mod projects;
 +pub(crate) mod provider_selection;
- mod command_exec_processor;
- mod config_processor;
- mod diagnostics;
+ mod remote_control_processor;
+ mod search;
+ mod thread_enrichment;
 diff --git a/codex-rs/app-server/src/request_processors/catalog_processor.rs b/codex-rs/app-server/src/request_processors/catalog_processor.rs
 index 0b2178e..42b7fed 100644
 --- a/codex-rs/app-server/src/request_processors/catalog_processor.rs
@@ -131,12 +162,36 @@ index 0b2178e..42b7fed 100644
          let total = models.len();
  
          if total == 0 {
+diff --git a/codex-rs/app-server/src/request_processors/feedback_processor.rs b/codex-rs/app-server/src/request_processors/feedback_processor.rs
+index e7964fc..df30a2f 100644
+--- a/codex-rs/app-server/src/request_processors/feedback_processor.rs
++++ b/codex-rs/app-server/src/request_processors/feedback_processor.rs
+@@ -736,6 +736,7 @@ mod tests {
+                     network: None,
+                     file_system_sandbox_policy: None,
+                     model: (*model).to_string(),
++                    model_provider: None,
+                     history_portability_debt: None,
+                     comp_hash: None,
+                     personality: None,
+diff --git a/codex-rs/app-server/src/request_processors/persisted_resume_settings_tests.rs b/codex-rs/app-server/src/request_processors/persisted_resume_settings_tests.rs
+index a480bd7..bb39840 100644
+--- a/codex-rs/app-server/src/request_processors/persisted_resume_settings_tests.rs
++++ b/codex-rs/app-server/src/request_processors/persisted_resume_settings_tests.rs
+@@ -75,6 +75,7 @@ fn turn_context_item(
+         network: None,
+         file_system_sandbox_policy: None,
+         model: "gpt-5".to_string(),
++        model_provider: None,
+         history_portability_debt: None,
+         comp_hash: None,
+         personality: None,
 diff --git a/codex-rs/app-server/src/request_processors/provider_selection.rs b/codex-rs/app-server/src/request_processors/provider_selection.rs
 new file mode 100644
-index 0000000..ddb1aed
+index 0000000..5de60c3
 --- /dev/null
 +++ b/codex-rs/app-server/src/request_processors/provider_selection.rs
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,116 @@
 +//! Provider-qualified model IDs using the existing Desktop model/settings RPCs.
 +//! These IDs are selectors only and must never be sent upstream as model names.
 +use super::*;
@@ -148,9 +203,13 @@ index 0000000..ddb1aed
 +    let Some(value) = value.strip_prefix(PREFIX) else {
 +        return Ok(None);
 +    };
-+    let (provider, model) = value.split_once(':').ok_or_else(|| invalid_request("invalid provider-qualified model"))?;
++    let (provider, model) = value
++        .split_once(':')
++        .ok_or_else(|| invalid_request("invalid provider-qualified model"))?;
 +    if !matches!(provider, "openai" | "xingchi" | "omniai" | "agentrouter")
-+        || model.is_empty() || model.len() > 128 || model.chars().any(char::is_control)
++        || model.is_empty()
++        || model.len() > 128
++        || model.chars().any(char::is_control)
 +    {
 +        return Err(invalid_request("invalid provider-qualified model"));
 +    }
@@ -161,8 +220,13 @@ index 0000000..ddb1aed
 +    model: &mut Option<String>,
 +    mode: &mut Option<codex_protocol::config_types::CollaborationMode>,
 +) -> Result<Option<(String, String)>, JSONRPCErrorError> {
-+    let selection = mode.as_ref().map(|mode| mode.settings.model.as_str())
-+        .or(model.as_deref()).map(decode).transpose()?.flatten()
++    let selection = mode
++        .as_ref()
++        .map(|mode| mode.settings.model.as_str())
++        .or(model.as_deref())
++        .map(decode)
++        .transpose()?
++        .flatten()
 +        .map(|(provider, model)| (provider.to_owned(), model.to_owned()));
 +    if let Some((_, native_model)) = &selection {
 +        *model = Some(native_model.clone());
@@ -174,12 +238,18 @@ index 0000000..ddb1aed
 +}
 +
 +pub(super) fn extend_models(models: &mut Vec<Model>, config: &Config) {
-+    if !config.model_providers.values().any(|provider| !provider.picker_models.is_empty()) {
++    if !config
++        .model_providers
++        .values()
++        .any(|provider| !provider.picker_models.is_empty())
++    {
 +        return;
 +    }
 +    let native = models.clone();
 +    for provider_id in ["openai", "xingchi", "omniai", "agentrouter"] {
-+        let Some(provider) = config.model_providers.get(provider_id) else { continue };
++        let Some(provider) = config.model_providers.get(provider_id) else {
++            continue;
++        };
 +        // The original active provider's native catalog supplies a return path.
 +        // Other providers require explicit verified model IDs, never guesses.
 +        let mut model_ids = provider.picker_models.clone();
@@ -191,16 +261,24 @@ index 0000000..ddb1aed
 +        for model_id in model_ids {
 +            let known = native.iter().find(|model| model.model == model_id);
 +            let mut model = known.cloned().unwrap_or_else(|| Model {
-+                id: model_id.clone(), model: model_id.clone(),
-+                upgrade: None, upgrade_info: None, availability_nux: None,
-+                display_name: model_id.clone(), description: String::new(),
-+                model_specialty: None, hidden: false,
++                id: model_id.clone(),
++                model: model_id.clone(),
++                upgrade: None,
++                upgrade_info: None,
++                availability_nux: None,
++                display_name: model_id.clone(),
++                description: String::new(),
++                model_specialty: None,
++                hidden: false,
 +                supported_reasoning_efforts: Vec::new(),
 +                default_reasoning_effort: codex_protocol::openai_models::ReasoningEffort::None,
 +                input_modalities: vec![codex_protocol::openai_models::InputModality::Text],
-+                supports_personality: false, multi_agent_version: None,
-+                additional_speed_tiers: Vec::new(), service_tiers: Vec::new(),
-+                default_service_tier: None, is_default: false,
++                supports_personality: false,
++                multi_agent_version: None,
++                additional_speed_tiers: Vec::new(),
++                service_tiers: Vec::new(),
++                default_service_tier: None,
++                is_default: false,
 +            });
 +            model.id = format!("{PREFIX}{provider_id}:{model_id}");
 +            model.model = model.id.clone();
@@ -208,7 +286,10 @@ index 0000000..ddb1aed
 +            model.description = if known.is_some() {
 +                format!("Direct connection to {}", provider.name)
 +            } else {
-+                format!("Direct connection to {}; model capabilities are not in the catalog", provider.name)
++                format!(
++                    "Direct connection to {}; model capabilities are not in the catalog",
++                    provider.name
++                )
 +            };
 +            model.is_default = false;
 +            model.hidden = false;
@@ -229,10 +310,10 @@ index 0000000..ddb1aed
 +mod tests;
 diff --git a/codex-rs/app-server/src/request_processors/provider_selection_tests.rs b/codex-rs/app-server/src/request_processors/provider_selection_tests.rs
 new file mode 100644
-index 0000000..4caf563
+index 0000000..ab8c399
 --- /dev/null
 +++ b/codex-rs/app-server/src/request_processors/provider_selection_tests.rs
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,31 @@
 +use super::*;
 +use pretty_assertions::assert_eq;
 +
@@ -240,9 +321,16 @@ index 0000000..4caf563
 +fn provider_selection_decodes_only_explicit_selectors() {
 +    assert_eq!(decode("gpt-test").unwrap(), None);
 +    for provider in ["openai", "xingchi", "omniai", "agentrouter"] {
-+        assert_eq!(decode(&format!("codex-provider:{provider}:model:version")).unwrap(), Some((provider, "model:version")));
++        assert_eq!(
++            decode(&format!("codex-provider:{provider}:model:version")).unwrap(),
++            Some((provider, "model:version"))
++        );
 +    }
-+    for value in ["codex-provider:other:model", "codex-provider:xingchi:", "codex-provider:omniai:model\n"] {
++    for value in [
++        "codex-provider:other:model",
++        "codex-provider:xingchi:",
++        "codex-provider:omniai:model\n",
++    ] {
 +        assert!(decode(value).is_err());
 +    }
 +}
@@ -251,14 +339,17 @@ index 0000000..4caf563
 +fn provider_selection_normalizes_native_model() {
 +    let mut model = Some("codex-provider:agentrouter:gpt-test".to_owned());
 +    let mut mode = None;
-+    assert_eq!(normalize(&mut model, &mut mode).unwrap(), Some(("agentrouter".into(), "gpt-test".into())));
++    assert_eq!(
++        normalize(&mut model, &mut mode).unwrap(),
++        Some(("agentrouter".into(), "gpt-test".into()))
++    );
 +    assert_eq!(model.as_deref(), Some("gpt-test"));
 +}
 diff --git a/codex-rs/app-server/src/request_processors/thread_processor.rs b/codex-rs/app-server/src/request_processors/thread_processor.rs
-index fe4bec3..f094d74 100644
+index fe4bec3..66297e5 100644
 --- a/codex-rs/app-server/src/request_processors/thread_processor.rs
 +++ b/codex-rs/app-server/src/request_processors/thread_processor.rs
-@@ -460,6 +460,109 @@ enum RunningThreadResumeResult {
+@@ -460,6 +460,163 @@ enum RunningThreadResumeResult {
  }
  
  impl ThreadRequestProcessor {
@@ -274,24 +365,37 @@ index fe4bec3..f094d74 100644
 +        client_name: Option<String>,
 +        client_version: Option<String>,
 +    ) -> Result<tokio::sync::OwnedSemaphorePermit, JSONRPCErrorError> {
-+        let permit = self.thread_list_state_permit.clone().acquire_owned().await
++        let permit = self
++            .thread_list_state_permit
++            .clone()
++            .acquire_owned()
++            .await
 +            .map_err(|error| internal_error(format!("runtime gate closed: {error}")))?;
 +        let (thread_id, thread) = self.load_thread(thread_id).await?;
 +        ensure_direct_input_allowed(thread.as_ref()).await?;
 +        if matches!(thread.agent_status().await, AgentStatus::Running) {
-+            return Err(invalid_request("wait for the active turn before switching providers"));
++            return Err(invalid_request(
++                "wait for the active turn before switching providers",
++            ));
 +        }
 +        let current_config = thread.config().await;
 +        if current_config.model_provider_id == provider_id {
 +            return Ok(permit);
 +        }
-+        let target = current_config.model_providers.get(provider_id)
++        let target = current_config
++            .model_providers
++            .get(provider_id)
 +            .ok_or_else(|| invalid_request("provider is not configured"))?;
-+        if !target.picker_models.iter().any(|candidate| candidate == model)
++        if !target
++            .picker_models
++            .iter()
++            .any(|candidate| candidate == model)
 +            && provider_id != self.config.model_provider_id
 +            && provider_id != "openai"
 +        {
-+            return Err(invalid_request("model is not in the configured provider picker catalog"));
++            return Err(invalid_request(
++                "model is not in the configured provider picker catalog",
++            ));
 +        }
 +        let rollback = ThreadRevertRuntimeSnapshot {
 +            config: current_config.as_ref().clone(),
@@ -300,8 +404,11 @@ index fe4bec3..f094d74 100644
 +        };
 +        // Validate that the persisted thread is readable before stopping its runtime.
 +        self.read_stored_thread_for_resume(
-+            &thread_id.to_string(), /*path*/ None, /*include_history*/ false,
-+        ).await?;
++            &thread_id.to_string(),
++            /*path*/ None,
++            /*include_history*/ false,
++        )
++        .await?;
 +        let mut config = current_config.as_ref().clone();
 +        config.model_provider_id = provider_id.to_owned();
 +        config.model_provider = target.clone();
@@ -316,51 +423,89 @@ index fe4bec3..f094d74 100644
 +            settings,
 +            client_mcp_extensions: thread.client_mcp_extensions(),
 +        };
-+        if matches!(self.ensure_conversation_listener(
-+            thread_id, request_id.connection_id, /*raw_events_enabled*/ false,
-+        ).await?, EnsureConversationListenerResult::ConnectionClosed) {
-+            return Err(internal_error("connection closed before provider selection"));
++        if matches!(
++            self.ensure_conversation_listener(
++                thread_id,
++                request_id.connection_id,
++                /*raw_events_enabled*/ false,
++            )
++            .await?,
++            EnsureConversationListenerResult::ConnectionClosed
++        ) {
++            return Err(internal_error(
++                "connection closed before provider selection",
++            ));
 +        }
 +        let state = self.thread_state_manager.thread_state(thread_id).await;
 +        let drain = state.lock().await.register_shutdown_drain_waiter();
-+        if !matches!(wait_for_thread_shutdown(&thread).await, ThreadShutdownResult::Complete) {
++        if !matches!(
++            wait_for_thread_shutdown(&thread).await,
++            ThreadShutdownResult::Complete
++        ) {
 +            state.lock().await.take_shutdown_drain_waiter();
-+            return Err(internal_error("provider selection stopped: runtime shutdown did not complete"));
++            return Err(internal_error(
++                "provider selection stopped: runtime shutdown did not complete",
++            ));
 +        }
-+        if !matches!(tokio::time::timeout(Duration::from_secs(10), drain).await, Ok(Ok(()))) {
++        if !matches!(
++            tokio::time::timeout(Duration::from_secs(10), drain).await,
++            Ok(Ok(()))
++        ) {
 +            state.lock().await.take_shutdown_drain_waiter();
-+            return Err(internal_error("provider selection stopped: listener did not drain"));
++            return Err(internal_error(
++                "provider selection stopped: listener did not drain",
++            ));
 +        }
 +        self.thread_manager.remove_thread(&thread_id).await;
 +        // No store mutation: reload the same persisted history with a new
 +        // provider-owned transport/auth instance and all subscriptions intact.
-+        if let Err(error) = self.reload_paginated_thread(
-+            request_id, thread_id, snapshot, client_name.clone(), client_version.clone(),
-+        ).await {
++        if let Err(error) = self
++            .reload_paginated_thread(
++                request_id,
++                thread_id,
++                snapshot,
++                client_name.clone(),
++                client_version.clone(),
++            )
++            .await
++        {
 +            // If initialization failed before installing a replacement, restore
 +            // the old provider from the same persisted transcript.
-+            if self.thread_manager.get_thread(thread_id).await.is_err() {
-+                if let Err(rollback_error) = self.reload_paginated_thread(
-+                    request_id, thread_id, rollback, client_name, client_version,
-+                ).await {
++            if self.thread_manager.get_thread(thread_id).await.is_err()
++                && let Err(rollback_error) = self
++                    .reload_paginated_thread(
++                        request_id,
++                        thread_id,
++                        rollback,
++                        client_name,
++                        client_version,
++                    )
++                    .await
++                {
 +                    return Err(internal_error(format!(
 +                        "provider selection failed: {error:?}; runtime restore failed: {rollback_error:?}; persisted history is unchanged"
 +                    )));
 +                }
-+            }
 +            return Err(error);
 +        }
 +        let (_, reloaded) = self.load_thread(&thread_id.to_string()).await?;
-+        let thread_settings = thread_settings_from_config_snapshot(&reloaded.config_snapshot().await);
-+        let changed = state.lock().await.note_thread_settings(thread_settings.clone());
++        let thread_settings =
++            thread_settings_from_config_snapshot(&reloaded.config_snapshot().await);
++        let changed = state
++            .lock()
++            .await
++            .note_thread_settings(thread_settings.clone());
 +        if changed {
-+            self.outgoing.send_server_notification(
-+                codex_app_server_protocol::ServerNotification::ThreadSettingsUpdated(
-+                    codex_app_server_protocol::ThreadSettingsUpdatedNotification {
-+                        thread_id: thread_id.to_string(), thread_settings,
-+                    },
-+                ),
-+            ).await;
++            self.outgoing
++                .send_server_notification(
++                    codex_app_server_protocol::ServerNotification::ThreadSettingsUpdated(
++                        codex_app_server_protocol::ThreadSettingsUpdatedNotification {
++                            thread_id: thread_id.to_string(),
++                            thread_settings,
++                        },
++                    ),
++                )
++                .await;
 +        }
 +        Ok(permit)
 +    }
@@ -368,14 +513,15 @@ index fe4bec3..f094d74 100644
      #[allow(clippy::too_many_arguments)]
      pub(crate) fn new(
          auth_manager: Arc<AuthManager>,
-@@ -2280,8 +2383,13 @@ impl ThreadRequestProcessor {
+@@ -2280,8 +2437,14 @@ impl ThreadRequestProcessor {
              thread_status,
              /*has_live_in_progress_turn*/ false,
          );
 -        let (turns_backwards_cursor, items_backwards_cursor) =
 -            Self::paginated_resume_backwards_cursors(self.thread_store.as_ref(), thread_id).await?;
 +        let (turns_backwards_cursor, items_backwards_cursor) = if matches!(
-+            codex_thread.config_snapshot().await.history_mode, ThreadHistoryMode::Paginated,
++            codex_thread.config_snapshot().await.history_mode,
++            ThreadHistoryMode::Paginated,
 +        ) {
 +            Self::paginated_resume_backwards_cursors(self.thread_store.as_ref(), thread_id).await?
 +        } else {
@@ -384,7 +530,7 @@ index fe4bec3..f094d74 100644
          Ok(ThreadRevertResponse {
              thread,
              turns_backwards_cursor,
-@@ -2356,7 +2464,7 @@ impl ThreadRequestProcessor {
+@@ -2356,7 +2519,7 @@ impl ThreadRequestProcessor {
          params: ThreadCompactStartParams,
      ) -> Result<ThreadCompactStartResponse, JSONRPCErrorError> {
          let ThreadCompactStartParams { thread_id } = params;
@@ -407,10 +553,10 @@ index 09b54eb..b65e5c4 100644
              base_url: Some("http://127.0.0.1:8061/api/codex".to_string()),
              env_key: None,
 diff --git a/codex-rs/app-server/src/request_processors/turn_processor.rs b/codex-rs/app-server/src/request_processors/turn_processor.rs
-index aec4870..1314004 100644
+index aec4870..6593e87 100644
 --- a/codex-rs/app-server/src/request_processors/turn_processor.rs
 +++ b/codex-rs/app-server/src/request_processors/turn_processor.rs
-@@ -170,7 +170,13 @@ impl TurnRequestProcessor {
+@@ -170,7 +170,17 @@ impl TurnRequestProcessor {
          params: TurnStartParams,
          app_server_client_name: Option<String>,
          app_server_client_version: Option<String>,
@@ -418,13 +564,17 @@ index aec4870..1314004 100644
      ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
 +        let _runtime_permit = match runtime_permit {
 +            Some(permit) => permit,
-+            None => self.thread_list_state_permit.clone().acquire_owned().await
++            None => self
++                .thread_list_state_permit
++                .clone()
++                .acquire_owned()
++                .await
 +                .map_err(|error| internal_error(format!("runtime gate closed: {error}")))?,
 +        };
          validate_user_input_image_urls(&params.input)?;
          self.turn_start_inner(
              request_id,
-@@ -196,7 +202,13 @@ impl TurnRequestProcessor {
+@@ -196,7 +206,17 @@ impl TurnRequestProcessor {
          &self,
          request_id: &ConnectionRequestId,
          params: ThreadSettingsUpdateParams,
@@ -432,13 +582,17 @@ index aec4870..1314004 100644
      ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
 +        let _runtime_permit = match runtime_permit {
 +            Some(permit) => permit,
-+            None => self.thread_list_state_permit.clone().acquire_owned().await
++            None => self
++                .thread_list_state_permit
++                .clone()
++                .acquire_owned()
++                .await
 +                .map_err(|error| internal_error(format!("runtime gate closed: {error}")))?,
 +        };
          self.thread_settings_update_inner(request_id, params)
              .await
              .map(|response| Some(response.into()))
-@@ -518,6 +530,7 @@ impl TurnRequestProcessor {
+@@ -518,6 +538,7 @@ impl TurnRequestProcessor {
          app_server_client_name: Option<String>,
          app_server_client_version: Option<String>,
      ) -> Result<TurnStartResponse, JSONRPCErrorError> {
@@ -479,25 +633,25 @@ index c1b6269..21a5b9a 100644
          requires_openai_auth: true,
 diff --git a/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs b/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs
 new file mode 100644
-index 0000000..79fb5d3
+index 0000000..1f200d7
 --- /dev/null
 +++ b/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs
-@@ -0,0 +1,283 @@
+@@ -0,0 +1,388 @@
 +use super::*;
-+use pretty_assertions::assert_eq;
 +use codex_app_server_protocol::ModelListResponse;
 +use codex_app_server_protocol::ThreadCompactStartParams;
 +use codex_app_server_protocol::ThreadCompactStartResponse;
 +use codex_app_server_protocol::ThreadResumeParams;
 +use codex_app_server_protocol::ThreadResumeResponse;
++use pretty_assertions::assert_eq;
++use std::sync::Arc;
++use std::sync::Mutex;
 +use wiremock::Mock;
++use wiremock::Request;
++use wiremock::Respond;
 +use wiremock::ResponseTemplate;
 +use wiremock::matchers::method;
 +use wiremock::matchers::path;
-+use std::sync::Arc;
-+use std::sync::Mutex;
-+use wiremock::Request;
-+use wiremock::Respond;
 +
 +const WAIT: Duration = Duration::from_secs(60);
 +
@@ -508,15 +662,15 @@ index 0000000..79fb5d3
 +    fn respond(&self, request: &Request) -> ResponseTemplate {
 +        let body: Value = request.body_json().unwrap();
 +        for item in body["input"].as_array().unwrap() {
-+            if let Some(encrypted) = item["encrypted_content"].as_str() {
-+                if encrypted != format!("opaque-{}", self.0) {
++            if let Some(encrypted) = item["encrypted_content"].as_str()
++                && encrypted != format!("opaque-{}", self.0) {
 +                    return ResponseTemplate::new(400).set_body_json(json!({"error": {
 +                        "code": "invalid_encrypted_content", "message": "fixture rejected foreign ciphertext"
 +                    }}));
 +                }
-+            }
 +        }
-+        ResponseTemplate::new(200).insert_header("content-type", "text/event-stream")
++        ResponseTemplate::new(200)
++            .insert_header("content-type", "text/event-stream")
 +            .set_body_string(responses::sse(vec![
 +                json!({"type": "response.output_item.done", "item": {
 +                    "type": "reasoning", "id": "opaque", "summary": [],
@@ -530,24 +684,42 @@ index 0000000..79fb5d3
 +
 +async fn fixture_server(label: &str) -> wiremock::MockServer {
 +    let server = responses::start_mock_server().await;
-+    Mock::given(method("POST")).and(path("/v1/responses"))
++    Mock::given(method("POST"))
++        .and(path("/v1/responses"))
 +        .respond_with(PortableProvider(label.to_owned()))
-+        .mount(&server).await;
++        .mount(&server)
++        .await;
 +    server
 +}
 +
 +async fn completed(mcp: &mut TestAppServer) -> Result<()> {
-+    let notification = timeout(WAIT, mcp.read_stream_until_notification_message("turn/completed")).await??;
++    let notification = timeout(
++        WAIT,
++        mcp.read_stream_until_notification_message("turn/completed"),
++    )
++    .await??;
 +    let params = serde_json::to_value(notification)?;
-+    assert_eq!(params.pointer("/params/turn/status").and_then(Value::as_str), Some("completed"), "turn failed: {params}");
-+    assert_eq!(params.pointer("/params/turn/error"), Some(&Value::Null), "turn failed: {params}");
++    assert_eq!(
++        params
++            .pointer("/params/turn/status")
++            .and_then(Value::as_str),
++        Some("completed"),
++        "turn failed: {params}"
++    );
++    assert_eq!(
++        params.pointer("/params/turn/error"),
++        Some(&Value::Null),
++        "turn failed: {params}"
++    );
 +    Ok(())
 +}
 +
 +async fn compact(mcp: &mut TestAppServer, thread_id: &str) -> Result<()> {
-+    let id = mcp.send_thread_compact_start_request(ThreadCompactStartParams {
-+        thread_id: thread_id.to_owned(),
-+    }).await?;
++    let id = mcp
++        .send_thread_compact_start_request(ThreadCompactStartParams {
++            thread_id: thread_id.to_owned(),
++        })
++        .await?;
 +    let _: ThreadCompactStartResponse = timeout(WAIT, mcp.read_response(id)).await??;
 +    completed(mcp).await
 +}
@@ -573,80 +745,124 @@ index 0000000..79fb5d3
 +        .with_extra_config(&extra).write(codex_home.path())?;
 +    write_models_cache(codex_home.path())?;
 +    let config_before = std::fs::read(codex_home.path().join("config.toml"))?;
-+    let mut mcp = TestAppServer::builder().with_codex_home(codex_home.path())
-+        .build_initialized_with_timeout(WAIT).await?;
++    let mut mcp = TestAppServer::builder()
++        .with_codex_home(codex_home.path())
++        .build_initialized_with_timeout(WAIT)
++        .await?;
 +    let thread = start_thread(&mut mcp).await?.thread;
 +    start_text_turn(&mut mcp, thread.id.clone()).await?;
 +    completed(&mut mcp).await?;
-+    let list_id = mcp.send_raw_request("model/list", Some(json!({"includeHidden": true}))).await?;
++    let list_id = mcp
++        .send_raw_request("model/list", Some(json!({"includeHidden": true})))
++        .await?;
 +    let models: ModelListResponse = timeout(WAIT, mcp.read_response(list_id)).await??;
-+    let uncatalogued = models.data.iter().find(|model|
-+        model.model == "codex-provider:xingchi:fixture-new-model").expect("explicit model entry");
++    let uncatalogued = models
++        .data
++        .iter()
++        .find(|model| model.model == "codex-provider:xingchi:fixture-new-model")
++        .expect("explicit model entry");
 +    assert!(uncatalogued.supported_reasoning_efforts.is_empty());
-+    assert_eq!(uncatalogued.input_modalities,
-+        vec![codex_protocol::openai_models::InputModality::Text]);
++    assert_eq!(
++        uncatalogued.input_modalities,
++        vec![codex_protocol::openai_models::InputModality::Text]
++    );
 +    for provider in ["omniai", "agentrouter"] {
-+        assert!(models.data.iter().any(|model| model.model == format!("codex-provider:{provider}:mock-model")));
++        assert!(
++            models
++                .data
++                .iter()
++                .any(|model| model.model == format!("codex-provider:{provider}:mock-model"))
++        );
 +    }
 +    for _ in 0..3 {
 +        for provider in ["omniai", "agentrouter", "xingchi"] {
-+            let id = mcp.send_thread_settings_update_request(ThreadSettingsUpdateParams {
-+                thread_id: thread.id.clone(),
-+                model: Some(format!("codex-provider:{provider}:mock-model")),
-+                ..Default::default()
-+            }).await?;
++            let id = mcp
++                .send_thread_settings_update_request(ThreadSettingsUpdateParams {
++                    thread_id: thread.id.clone(),
++                    model: Some(format!("codex-provider:{provider}:mock-model")),
++                    ..Default::default()
++                })
++                .await?;
 +            let _: ThreadSettingsUpdateResponse = timeout(WAIT, mcp.read_response(id)).await??;
 +            // Compact must work as the FIRST operation on the alternative
 +            // provider, before any regular turn establishes portability debt.
 +            compact(&mut mcp, &thread.id).await?;
 +            start_text_turn(&mut mcp, thread.id.clone()).await?;
 +            completed(&mut mcp).await?;
-+            let id = mcp.send_thread_read_request(ThreadReadParams {
-+                thread_id: thread.id.clone(), include_turns: true,
-+            }).await?;
++            let id = mcp
++                .send_thread_read_request(ThreadReadParams {
++                    thread_id: thread.id.clone(),
++                    include_turns: true,
++                })
++                .await?;
 +            let read: ThreadReadResponse = timeout(WAIT, mcp.read_response(id)).await??;
 +            assert_eq!(read.thread.id, thread.id);
 +            assert_eq!(read.thread.model_provider, provider);
-+            assert!(read.thread.turns.len() >= 2, "transcript must survive compaction");
++            assert!(
++                read.thread.turns.len() >= 2,
++                "transcript must survive compaction"
++            );
 +        }
 +    }
 +    // Restart while a different provider is active, rather than returning to
 +    // the process default first.
-+    let id = mcp.send_thread_settings_update_request(ThreadSettingsUpdateParams {
-+        thread_id: thread.id.clone(),
-+        model: Some("codex-provider:agentrouter:mock-model".into()),
-+        ..Default::default()
-+    }).await?;
++    let id = mcp
++        .send_thread_settings_update_request(ThreadSettingsUpdateParams {
++            thread_id: thread.id.clone(),
++            model: Some("codex-provider:agentrouter:mock-model".into()),
++            ..Default::default()
++        })
++        .await?;
 +    let _: ThreadSettingsUpdateResponse = timeout(WAIT, mcp.read_response(id)).await??;
 +    start_text_turn(&mut mcp, thread.id.clone()).await?;
 +    completed(&mut mcp).await?;
 +    assert!(mcp.shutdown_gracefully().await?.success());
 +    drop(mcp);
-+    let mut restarted = TestAppServer::builder().with_codex_home(codex_home.path())
-+        .build_initialized_with_timeout(WAIT).await?;
-+    let id = restarted.send_thread_resume_request(ThreadResumeParams {
-+        thread_id: thread.id.clone(), ..Default::default()
-+    }).await?;
++    let mut restarted = TestAppServer::builder()
++        .with_codex_home(codex_home.path())
++        .build_initialized_with_timeout(WAIT)
++        .await?;
++    let id = restarted
++        .send_thread_resume_request(ThreadResumeParams {
++            thread_id: thread.id.clone(),
++            ..Default::default()
++        })
++        .await?;
 +    let resumed: ThreadResumeResponse = timeout(WAIT, restarted.read_response(id)).await??;
 +    assert_eq!(resumed.thread.id, thread.id);
 +    assert_eq!(resumed.thread.model_provider, "agentrouter");
 +    start_text_turn(&mut restarted, thread.id.clone()).await?;
 +    completed(&mut restarted).await?;
-+    for (provider, server) in [("xingchi", &xingchi), ("omniai", &omniai), ("agentrouter", &agentrouter)] {
++    for (provider, server) in [
++        ("xingchi", &xingchi),
++        ("omniai", &omniai),
++        ("agentrouter", &agentrouter),
++    ] {
 +        let requests = server.received_requests().await.unwrap();
-+        let requests = requests.iter().filter(|request| request.url.path() == "/v1/responses").collect::<Vec<_>>();
++        let requests = requests
++            .iter()
++            .filter(|request| request.url.path() == "/v1/responses")
++            .collect::<Vec<_>>();
 +        assert!(requests.len() >= 6);
 +        for request in requests {
 +            let body: Value = request.body_json()?;
 +            assert_eq!(body["model"], "mock-model");
 +            let metadata: Value = serde_json::from_str(
-+                body["client_metadata"]["x-codex-turn-metadata"].as_str().expect("turn metadata"),
++                body["client_metadata"]["x-codex-turn-metadata"]
++                    .as_str()
++                    .expect("turn metadata"),
 +            )?;
 +            assert_eq!(metadata["thread_id"], thread.id);
-+            assert_eq!(request.headers.get("authorization").unwrap().to_str()?, format!("Bearer fixture-{provider}"));
++            assert_eq!(
++                request.headers.get("authorization").unwrap().to_str()?,
++                format!("Bearer fixture-{provider}")
++            );
 +        }
 +    }
-+    assert_eq!(std::fs::read(codex_home.path().join("config.toml"))?, config_before);
++    assert_eq!(
++        std::fs::read(codex_home.path().join("config.toml"))?,
++        config_before
++    );
 +    Ok(())
 +}
 +
@@ -669,7 +885,8 @@ index 0000000..79fb5d3
 +            }}));
 +        }
 +        state.0 += 1;
-+        ResponseTemplate::new(200).insert_header("content-type", "text/event-stream")
++        ResponseTemplate::new(200)
++            .insert_header("content-type", "text/event-stream")
 +            .set_body_string(responses::sse(vec![
 +                responses::ev_assistant_message("reply", "KEEP_SENTINEL xingchi"),
 +                responses::ev_completed("ok"),
@@ -678,12 +895,16 @@ index 0000000..79fb5d3
 +}
 +
 +#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-+async fn provider_selection_recovers_stuck_105_with_alternative_compact_same_thread() -> Result<()> {
++async fn provider_selection_recovers_stuck_105_with_alternative_compact_same_thread() -> Result<()>
++{
 +    let original = responses::start_mock_server().await;
 +    let alternate = fixture_server("omniai").await;
 +    let state = Arc::new(Mutex::new((0, false)));
-+    Mock::given(method("POST")).and(path("/v1/responses"))
-+        .respond_with(Stuck105(Arc::clone(&state))).mount(&original).await;
++    Mock::given(method("POST"))
++        .and(path("/v1/responses"))
++        .respond_with(Stuck105(Arc::clone(&state)))
++        .mount(&original)
++        .await;
 +    let codex_home = TempDir::new()?;
 +    MockResponsesConfig::new(&original.uri()).with_model_provider("xingchi")
 +        .with_provider_name("xingchi")
@@ -692,30 +913,51 @@ index 0000000..79fb5d3
 +        .with_extra_config(&format!("[model_providers.omniai]\nname = 'omniai'\nbase_url = '{}/v1'\nwire_api = 'responses'\npicker_models = ['mock-model']", alternate.uri()))
 +        .write(codex_home.path())?;
 +    write_models_cache(codex_home.path())?;
-+    let mut mcp = TestAppServer::builder().with_codex_home(codex_home.path())
-+        .build_initialized_with_timeout(WAIT).await?;
++    let mut mcp = TestAppServer::builder()
++        .with_codex_home(codex_home.path())
++        .build_initialized_with_timeout(WAIT)
++        .await?;
 +    let thread = start_thread(&mut mcp).await?.thread;
 +    for _ in 0..105 {
 +        start_text_turn(&mut mcp, thread.id.clone()).await?;
 +        completed(&mut mcp).await?;
 +    }
 +    start_text_turn(&mut mcp, thread.id.clone()).await?;
-+    let failed = timeout(WAIT, mcp.read_stream_until_notification_message("turn/completed")).await??;
++    let failed = timeout(
++        WAIT,
++        mcp.read_stream_until_notification_message("turn/completed"),
++    )
++    .await??;
 +    let failed = serde_json::to_value(failed)?;
-+    assert_eq!(failed.pointer("/params/turn/status").and_then(Value::as_str), Some("failed"));
++    assert_eq!(
++        failed
++            .pointer("/params/turn/status")
++            .and_then(Value::as_str),
++        Some("failed")
++    );
 +    assert!(!state.lock().unwrap().1);
 +    for provider in ["omniai", "xingchi"] {
-+        let id = mcp.send_thread_settings_update_request(ThreadSettingsUpdateParams {
-+            thread_id: thread.id.clone(), model: Some(format!("codex-provider:{provider}:mock-model")),
-+            ..Default::default()
-+        }).await?;
++        let id = mcp
++            .send_thread_settings_update_request(ThreadSettingsUpdateParams {
++                thread_id: thread.id.clone(),
++                model: Some(format!("codex-provider:{provider}:mock-model")),
++                ..Default::default()
++            })
++            .await?;
 +        let _: ThreadSettingsUpdateResponse = timeout(WAIT, mcp.read_response(id)).await??;
-+        if provider == "omniai" { compact(&mut mcp, &thread.id).await?; }
++        if provider == "omniai" {
++            compact(&mut mcp, &thread.id).await?;
++        }
 +        start_text_turn(&mut mcp, thread.id.clone()).await?;
 +        completed(&mut mcp).await?;
 +    }
 +    assert!(state.lock().unwrap().1);
-+    let id = mcp.send_thread_read_request(ThreadReadParams {thread_id: thread.id.clone(), include_turns: true}).await?;
++    let id = mcp
++        .send_thread_read_request(ThreadReadParams {
++            thread_id: thread.id.clone(),
++            include_turns: true,
++        })
++        .await?;
 +    let read: ThreadReadResponse = timeout(WAIT, mcp.read_response(id)).await??;
 +    assert_eq!(read.thread.id, thread.id);
 +    assert_eq!(read.thread.model_provider, "xingchi");
@@ -727,15 +969,22 @@ index 0000000..79fb5d3
 +async fn provider_selection_rejects_active_turn_without_losing_work() -> Result<()> {
 +    let original = responses::start_mock_server().await;
 +    let alternate = fixture_server("omniai").await;
-+    Mock::given(method("POST")).and(path("/v1/responses"))
-+        .respond_with(ResponseTemplate::new(200)
-+            .insert_header("content-type", "text/event-stream")
-+            .set_body_string(responses::sse(vec![
-+                responses::ev_assistant_message("reply", "KEEP_SENTINEL completed original work"),
-+                responses::ev_completed("ok"),
-+            ]))
-+            .set_delay(Duration::from_secs(2)))
-+        .mount(&original).await;
++    Mock::given(method("POST"))
++        .and(path("/v1/responses"))
++        .respond_with(
++            ResponseTemplate::new(200)
++                .insert_header("content-type", "text/event-stream")
++                .set_body_string(responses::sse(vec![
++                    responses::ev_assistant_message(
++                        "reply",
++                        "KEEP_SENTINEL completed original work",
++                    ),
++                    responses::ev_completed("ok"),
++                ]))
++                .set_delay(Duration::from_secs(2)),
++        )
++        .mount(&original)
++        .await;
 +    let codex_home = TempDir::new()?;
 +    MockResponsesConfig::new(&original.uri()).with_model_provider("xingchi")
 +        .with_provider_name("xingchi")
@@ -743,23 +992,33 @@ index 0000000..79fb5d3
 +        .with_extra_config(&format!("[model_providers.omniai]\nname = 'omniai'\nbase_url = '{}/v1'\nwire_api = 'responses'\npicker_models = ['mock-model']", alternate.uri()))
 +        .write(codex_home.path())?;
 +    write_models_cache(codex_home.path())?;
-+    let mut mcp = TestAppServer::builder().with_codex_home(codex_home.path())
-+        .build_initialized_with_timeout(WAIT).await?;
++    let mut mcp = TestAppServer::builder()
++        .with_codex_home(codex_home.path())
++        .build_initialized_with_timeout(WAIT)
++        .await?;
 +    let thread = start_thread(&mut mcp).await?.thread;
 +    start_text_turn(&mut mcp, thread.id.clone()).await?;
-+    let id = mcp.send_thread_settings_update_request(ThreadSettingsUpdateParams {
-+        thread_id: thread.id.clone(), model: Some("codex-provider:omniai:mock-model".into()),
-+        ..Default::default()
-+    }).await?;
-+    let error = timeout(WAIT, mcp.read_stream_until_error_message(
-+        codex_app_server_protocol::RequestId::Integer(id),
-+    )).await??;
++    let id = mcp
++        .send_thread_settings_update_request(ThreadSettingsUpdateParams {
++            thread_id: thread.id.clone(),
++            model: Some("codex-provider:omniai:mock-model".into()),
++            ..Default::default()
++        })
++        .await?;
++    let error = timeout(
++        WAIT,
++        mcp.read_stream_until_error_message(codex_app_server_protocol::RequestId::Integer(id)),
++    )
++    .await??;
 +    assert!(error.error.message.contains("wait for the active turn"));
 +    completed(&mut mcp).await?;
 +    assert!(alternate.received_requests().await.unwrap().is_empty());
-+    let id = mcp.send_thread_read_request(ThreadReadParams {
-+        thread_id: thread.id.clone(), include_turns: true,
-+    }).await?;
++    let id = mcp
++        .send_thread_read_request(ThreadReadParams {
++            thread_id: thread.id.clone(),
++            include_turns: true,
++        })
++        .await?;
 +    let read: ThreadReadResponse = timeout(WAIT, mcp.read_response(id)).await??;
 +    assert_eq!(read.thread.id, thread.id);
 +    assert_eq!(read.thread.model_provider, "xingchi");
@@ -780,10 +1039,10 @@ index dee123f..f33681c 100644
  const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
  
 diff --git a/codex-rs/codex-api/src/error.rs b/codex-rs/codex-api/src/error.rs
-index d1d83cf..e184eaf 100644
+index d1d83cf..9d91f67 100644
 --- a/codex-rs/codex-api/src/error.rs
 +++ b/codex-rs/codex-api/src/error.rs
-@@ -49,3 +49,18 @@ impl From<RateLimitError> for ApiError {
+@@ -49,3 +49,31 @@ impl From<RateLimitError> for ApiError {
          Self::RateLimit(err.to_string())
      }
  }
@@ -793,20 +1052,33 @@ index d1d83cf..e184eaf 100644
 +    /// provider-specific session-limit recovery; retain the retry delay.
 +    pub fn with_original_session_limit_message(self) -> Self {
 +        if let Self::Retryable { message, delay } = self {
-+            let original = serde_json::from_str::<serde_json::Value>(&message).ok()
-+                .filter(|body| body.pointer("/error/code").and_then(serde_json::Value::as_str)
-+                    == Some("session_turn_limit_exceeded"))
-+                .map(|body| body.pointer("/error/message").and_then(serde_json::Value::as_str)
-+                    .unwrap_or_default().to_owned());
-+            Self::Retryable { message: original.unwrap_or(message), delay }
-+        } else { self }
++            let original = serde_json::from_str::<serde_json::Value>(&message)
++                .ok()
++                .filter(|body| {
++                    body.pointer("/error/code")
++                        .and_then(serde_json::Value::as_str)
++                        == Some("session_turn_limit_exceeded")
++                })
++                .map(|body| {
++                    body.pointer("/error/message")
++                        .and_then(serde_json::Value::as_str)
++                        .unwrap_or_default()
++                        .to_owned()
++                });
++            Self::Retryable {
++                message: original.unwrap_or(message),
++                delay,
++            }
++        } else {
++            self
++        }
 +    }
 +}
 diff --git a/codex-rs/codex-api/src/sse/responses.rs b/codex-rs/codex-api/src/sse/responses.rs
-index abef246..925cd43 100644
+index abef246..2cbd464 100644
 --- a/codex-rs/codex-api/src/sse/responses.rs
 +++ b/codex-rs/codex-api/src/sse/responses.rs
-@@ -439,6 +439,16 @@ pub fn process_responses_event(
+@@ -439,6 +439,17 @@ pub fn process_responses_event(
                                  serde_json::from_value::<MisalignmentErrorDetails>(details).ok()
                              }),
                          };
@@ -818,7 +1090,8 @@ index abef246..925cd43 100644
 +                            message: serde_json::json!({"error": {
 +                                "code": "session_turn_limit_exceeded",
 +                                "message": error.message,
-+                            }}).to_string(),
++                            }})
++                            .to_string(),
 +                        };
                      } else if matches!(error.code.as_deref(), Some("invalid_prompt" | "bio_policy"))
                      {
@@ -859,7 +1132,7 @@ index 8d5b8fe..98cb8eb 100644
              base_url: Some("http://127.0.0.1:8061/api/codex".to_string()),
              env_key: None,
 diff --git a/codex-rs/core/src/compact.rs b/codex-rs/core/src/compact.rs
-index c1a5f0b..9fbff7a 100644
+index c1a5f0b..616c762 100644
 --- a/codex-rs/core/src/compact.rs
 +++ b/codex-rs/core/src/compact.rs
 @@ -69,6 +69,7 @@ const COMPACT_USER_MESSAGE_MAX_TOKENS: usize = 20_000;
@@ -878,13 +1151,12 @@ index c1a5f0b..9fbff7a 100644
      )
      .await?;
      Ok(())
-@@ -161,20 +163,52 @@ pub(crate) async fn run_compact_task(
+@@ -161,20 +163,57 @@ pub(crate) async fn run_compact_task(
          collaboration_mode_kind: turn_context.mode(),
      });
      sess.send_event(&turn_context, start_event).await;
-+    let portability_boundary = crate::session::turn_guard::portability_boundary(
-+        &sess, &turn_context,
-+    ).await;
++    let portability_boundary =
++        crate::session::turn_guard::portability_boundary(&sess, &turn_context).await;
      run_compact_task_inner(
          sess.clone(),
 -        turn_context,
@@ -913,7 +1185,12 @@ index c1a5f0b..9fbff7a 100644
 +    injection: InitialContextInjection,
 +) -> CodexResult<()> {
 +    let input = vec![UserInput::Text {
-+        text: context.config.compact_prompt.as_deref().unwrap_or(SUMMARIZATION_PROMPT).to_owned(),
++        text: context
++            .config
++            .compact_prompt
++            .as_deref()
++            .unwrap_or(SUMMARIZATION_PROMPT)
++            .to_owned(),
 +        text_elements: Vec::new(),
 +    }];
 +    run_compact_task_inner(
@@ -926,14 +1203,15 @@ index c1a5f0b..9fbff7a 100644
 +        CompactionReason::UserRequested,
 +        CompactionPhase::StandaloneTurn,
 +        Some(format!("turn-guard-{}", uuid::Uuid::new_v4())),
-+    ).await
++    )
++    .await
 +}
 +
 +#[allow(clippy::too_many_arguments)]
  async fn run_compact_task_inner(
      sess: Arc<Session>,
      turn_context: Arc<TurnContext>,
-@@ -184,6 +218,7 @@ async fn run_compact_task_inner(
+@@ -184,6 +223,7 @@ async fn run_compact_task_inner(
      trigger: CompactionTrigger,
      reason: CompactionReason,
      phase: CompactionPhase,
@@ -941,7 +1219,7 @@ index c1a5f0b..9fbff7a 100644
  ) -> CodexResult<()> {
      let compaction_metadata =
          CompactionTurnMetadata::new(trigger, reason, CompactionImplementation::Responses, phase);
-@@ -219,6 +254,7 @@ async fn run_compact_task_inner(
+@@ -219,6 +259,7 @@ async fn run_compact_task_inner(
          portability_boundary,
          initial_context_injection,
          compaction_metadata,
@@ -949,7 +1227,7 @@ index c1a5f0b..9fbff7a 100644
      )
      .await;
      let status = compaction_status_from_result(&result);
-@@ -255,6 +291,7 @@ async fn run_compact_task_inner_impl(
+@@ -255,6 +296,7 @@ async fn run_compact_task_inner_impl(
      portability_boundary: Option<usize>,
      initial_context_injection: InitialContextInjection,
      compaction_metadata: CompactionTurnMetadata,
@@ -957,7 +1235,7 @@ index c1a5f0b..9fbff7a 100644
  ) -> CodexResult<String> {
      let compaction_item = TurnItem::ContextCompaction(ContextCompactionItem::new());
      sess.emit_turn_item_started(&turn_context, &compaction_item)
-@@ -273,13 +310,17 @@ async fn run_compact_task_inner_impl(
+@@ -273,13 +315,17 @@ async fn run_compact_task_inner_impl(
      // Reuse one client session so turn-scoped state (sticky routing, websocket incremental
      // request tracking)
      // survives retries within this compact turn.
@@ -976,14 +1254,15 @@ index c1a5f0b..9fbff7a 100644
      let compaction_response_id = loop {
          // Clone is required because of the loop
          let turn_input = history.clone().for_prompt_with_portability_boundary(
-@@ -335,6 +376,16 @@ async fn run_compact_task_inner_impl(
+@@ -335,6 +381,17 @@ async fn run_compact_task_inner_impl(
                  sess.send_event(&turn_context, event).await;
                  return Err(e);
              }
-+            Err(e) if crate::session::turn_guard::enabled(&turn_context.config.model_provider_id)
-+                && crate::session::turn_guard::is_session_turn_limit(&e)
-+                && (matches!(compaction_metadata.trigger(), CompactionTrigger::Auto)
-+                    || request_turn_id.is_some()) =>
++            Err(e)
++                if crate::session::turn_guard::enabled(&turn_context.config.model_provider_id)
++                    && crate::session::turn_guard::is_session_turn_limit(&e)
++                    && (matches!(compaction_metadata.trigger(), CompactionTrigger::Auto)
++                        || request_turn_id.is_some()) =>
 +            {
 +                // The outer auto-compaction coordinator performs one standalone
 +                // recovery. Do not consume network Retry or mark the active
@@ -994,19 +1273,19 @@ index c1a5f0b..9fbff7a 100644
                  if retries < max_retries {
                      retries += 1;
 diff --git a/codex-rs/core/src/session/mod.rs b/codex-rs/core/src/session/mod.rs
-index d5b317f..f2ae64c 100644
+index d5b317f..e677c94 100644
 --- a/codex-rs/core/src/session/mod.rs
 +++ b/codex-rs/core/src/session/mod.rs
-@@ -243,6 +243,7 @@ mod thread_settings;
- pub(crate) mod time_reminder;
+@@ -244,6 +244,7 @@ pub(crate) mod time_reminder;
  mod token_budget;
  pub(crate) mod turn;
-+pub(crate) mod turn_guard;
  pub(crate) mod turn_context;
++pub(crate) mod turn_guard;
  mod turn_input;
  mod turn_suspension;
+ mod world_state;
 diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.rs
-index b6a033d..4960476 100644
+index b6a033d..f02d70b 100644
 --- a/codex-rs/core/src/session/turn.rs
 +++ b/codex-rs/core/src/session/turn.rs
 @@ -169,6 +169,7 @@ pub(crate) async fn run_turn(
@@ -1025,7 +1304,7 @@ index b6a033d..4960476 100644
      loop {
          // Note that pending_input would be something like a message the user
          // submitted through the UI while the model was running. Though the UI
-@@ -452,6 +454,21 @@ pub(crate) async fn run_turn(
+@@ -452,6 +454,22 @@ pub(crate) async fn run_turn(
              }
          };
          let sampling_request_result: CodexResult<_> = async {
@@ -1038,16 +1317,17 @@ index b6a033d..4960476 100644
 +                    step_context: Arc::clone(&step_context),
 +                },
 +                super::turn_guard::GuardTrigger::Prevention,
-+            ).await? {
-+                portability_boundary = history_portability_debt.then_some(
-+                    sess.clone_history().await.annotated_items().len(),
-+                );
++            )
++            .await?
++            {
++                portability_boundary = history_portability_debt
++                    .then_some(sess.clone_history().await.annotated_items().len());
 +                client_session = sess.services.model_client.new_session();
 +            }
              super::time_reminder::maybe_record_current_time_reminder(
                  sess.as_ref(),
                  turn_context.as_ref(),
-@@ -494,6 +511,7 @@ pub(crate) async fn run_turn(
+@@ -494,6 +512,7 @@ pub(crate) async fn run_turn(
          .await;
          match sampling_request_result {
              Ok((sampling_request_output, sampling_request_input)) => {
@@ -1055,13 +1335,14 @@ index b6a033d..4960476 100644
                  let SamplingRequestResult {
                      needs_follow_up: model_needs_follow_up,
                      last_agent_message: sampling_request_last_agent_message,
-@@ -690,6 +708,30 @@ pub(crate) async fn run_turn(
+@@ -690,6 +709,31 @@ pub(crate) async fn run_turn(
                  sess.send_event(&turn_context, event).await;
                  break;
              }
-+            Err(e) if super::turn_guard::enabled(&turn_context.config.model_provider_id)
-+                && super::turn_guard::is_session_turn_limit(&e)
-+                && !turn_limit_recovery_attempted =>
++            Err(e)
++                if super::turn_guard::enabled(&turn_context.config.model_provider_id)
++                    && super::turn_guard::is_session_turn_limit(&e)
++                    && !turn_limit_recovery_attempted =>
 +            {
 +                turn_limit_recovery_attempted = true;
 +                super::turn_guard::compact_if_needed(
@@ -1073,12 +1354,12 @@ index b6a033d..4960476 100644
 +                        step_context: Arc::clone(&step_context),
 +                    },
 +                    super::turn_guard::GuardTrigger::Recovery,
-+                ).await?;
++                )
++                .await?;
 +                // The failed sampling request was rejected. Continue from the
 +                // recorded history; never requeue inputs or replay tool calls.
-+                portability_boundary = history_portability_debt.then_some(
-+                    sess.clone_history().await.annotated_items().len(),
-+                );
++                portability_boundary = history_portability_debt
++                    .then_some(sess.clone_history().await.annotated_items().len());
 +                client_session = sess.services.model_client.new_session();
 +                next_step_context = Some(step_context);
 +                continue;
@@ -1086,7 +1367,7 @@ index b6a033d..4960476 100644
              Err(e) => {
                  info!("Turn error: {e:#}");
                  let error = e.to_codex_protocol_error();
-@@ -1366,7 +1408,7 @@ async fn run_auto_compact(
+@@ -1366,7 +1410,7 @@ async fn run_auto_compact(
      reason: CompactionReason,
      phase: CompactionPhase,
  ) -> CodexResult<()> {
@@ -1095,47 +1376,150 @@ index b6a033d..4960476 100644
      let _profile_guard = turn_context.turn_timing_state.begin_compaction();
      if turn_context.config.features.enabled(Feature::TokenBudget) {
          // Compaction is the reset request, so force a new context window
-@@ -1380,6 +1422,8 @@ async fn run_auto_compact(
+@@ -1380,65 +1424,87 @@ async fn run_auto_compact(
          return Ok(());
      }
  
+-    match turn_context.provider.capabilities().remote_compaction {
+-        RemoteCompactionSupport::V2
+-            if turn_context
+-                .config
+-                .features
+-                .enabled(Feature::RemoteCompactionV2) =>
+-        {
+-            emit_compact_metric(
+-                &sess.services.session_telemetry,
+-                "remote_v2",
+-                /*manual*/ false,
+-            );
+-            run_inline_remote_auto_compact_task_v2(
+-                Arc::clone(sess),
+-                step_context,
+-                fallback_step_context,
+-                client_session,
+-                portability_boundary,
+-                portability_boundary,
+-                initial_context_injection,
+-                reason,
+-                phase,
+-            )
+-            .await?;
+-        }
+-        RemoteCompactionSupport::V2 => {
+-            emit_compact_metric(
+-                &sess.services.session_telemetry,
+-                "remote",
+-                /*manual*/ false,
+-            );
+-            run_inline_remote_auto_compact_task(
+-                Arc::clone(sess),
+-                step_context,
+-                fallback_step_context,
+-                client_session.turn_state(),
+-                portability_boundary,
+-                portability_boundary,
+-                initial_context_injection,
+-                reason,
+-                phase,
+-            )
+-            .await?;
 +    let recovery_injection = initial_context_injection.clone();
 +    let result: CodexResult<()> = async {
-     match turn_context.provider.capabilities().remote_compaction {
-         RemoteCompactionSupport::V2
-             if turn_context
-@@ -1432,7 +1476,7 @@ async fn run_auto_compact(
-             );
-             run_inline_auto_compact_task(
-                 Arc::clone(sess),
--                Arc::clone(turn_context),
-+                Arc::clone(&turn_context),
-                 portability_boundary,
-                 initial_context_injection,
-                 reason,
-@@ -1442,6 +1486,21 @@ async fn run_auto_compact(
++        match turn_context.provider.capabilities().remote_compaction {
++            RemoteCompactionSupport::V2
++                if turn_context
++                    .config
++                    .features
++                    .enabled(Feature::RemoteCompactionV2) =>
++            {
++                emit_compact_metric(
++                    &sess.services.session_telemetry,
++                    "remote_v2",
++                    /*manual*/ false,
++                );
++                run_inline_remote_auto_compact_task_v2(
++                    Arc::clone(sess),
++                    step_context,
++                    fallback_step_context,
++                    client_session,
++                    portability_boundary,
++                    portability_boundary,
++                    initial_context_injection,
++                    reason,
++                    phase,
++                )
++                .await?;
++            }
++            RemoteCompactionSupport::V2 => {
++                emit_compact_metric(
++                    &sess.services.session_telemetry,
++                    "remote",
++                    /*manual*/ false,
++                );
++                run_inline_remote_auto_compact_task(
++                    Arc::clone(sess),
++                    step_context,
++                    fallback_step_context,
++                    client_session.turn_state(),
++                    portability_boundary,
++                    portability_boundary,
++                    initial_context_injection,
++                    reason,
++                    phase,
++                )
++                .await?;
++            }
++            RemoteCompactionSupport::Unsupported => {
++                emit_compact_metric(
++                    &sess.services.session_telemetry,
++                    "local",
++                    /*manual*/ false,
++                );
++                run_inline_auto_compact_task(
++                    Arc::clone(sess),
++                    Arc::clone(&turn_context),
++                    portability_boundary,
++                    initial_context_injection,
++                    reason,
++                    phase,
++                )
++                .await?;
++            }
          }
-     }
-     Ok(())
-+    }.await;
+-        RemoteCompactionSupport::Unsupported => {
+-            emit_compact_metric(
+-                &sess.services.session_telemetry,
+-                "local",
+-                /*manual*/ false,
+-            );
+-            run_inline_auto_compact_task(
+-                Arc::clone(sess),
+-                Arc::clone(turn_context),
++        Ok(())
++    }
++    .await;
 +    if let Err(error) = result {
 +        if super::turn_guard::enabled(&turn_context.config.model_provider_id)
 +            && super::turn_guard::is_session_turn_limit(&error)
 +        {
 +            super::turn_guard::compact_if_needed(
-+                sess, &turn_context, portability_boundary, recovery_injection,
++                sess,
++                &turn_context,
+                 portability_boundary,
+-                initial_context_injection,
+-                reason,
+-                phase,
++                recovery_injection,
 +                super::turn_guard::GuardTrigger::Recovery,
-+            ).await?;
+             )
+             .await?;
 +            *client_session = sess.services.model_client.new_session();
 +        } else {
 +            return Err(error);
-+        }
-+    }
-+    Ok(())
- }
- 
- pub(super) fn collect_explicit_app_ids_from_skill_items(
-@@ -1577,6 +1636,7 @@ async fn run_sampling_request(
+         }
+     }
+     Ok(())
+@@ -1577,6 +1643,7 @@ async fn run_sampling_request(
              step_context.as_ref(),
              base_instructions.clone(),
          );
@@ -1143,7 +1527,7 @@ index b6a033d..4960476 100644
          let err = match try_run_sampling_request(
              tool_runtime.clone(),
              Arc::clone(&sess),
-@@ -1613,6 +1673,12 @@ async fn run_sampling_request(
+@@ -1613,6 +1680,12 @@ async fn run_sampling_request(
              original_input = Some(prompt.input);
          }
  
@@ -1158,10 +1542,10 @@ index b6a033d..4960476 100644
          }
 diff --git a/codex-rs/core/src/session/turn_guard.rs b/codex-rs/core/src/session/turn_guard.rs
 new file mode 100644
-index 0000000..4d7332c
+index 0000000..b7c5153
 --- /dev/null
 +++ b/codex-rs/core/src/session/turn_guard.rs
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,199 @@
 +//! Compatibility guard for providers with a session limit independent of tokens.
 +//!
 +//! An interval is an operator-selected request budget, not a claimed provider limit.
@@ -1230,7 +1614,10 @@ index 0000000..4d7332c
 +
 +pub(crate) fn enabled(provider: &str) -> bool {
 +    // Never opt the official provider into this compatibility behavior.
-+    matches!(provider.to_ascii_lowercase().as_str(), "xingchi" | "omniai" | "agentrouter")
++    matches!(
++        provider.to_ascii_lowercase().as_str(),
++        "xingchi" | "omniai" | "agentrouter"
++    )
 +}
 +
 +pub(crate) fn is_session_turn_limit(error: &CodexErr) -> bool {
@@ -1242,7 +1629,8 @@ index 0000000..4d7332c
 +    serde_json::from_str::<serde_json::Value>(body)
 +        .ok()
 +        .is_some_and(|body| {
-+            body.pointer("/error/code").and_then(serde_json::Value::as_str)
++            body.pointer("/error/code")
++                .and_then(serde_json::Value::as_str)
 +                == Some("session_turn_limit_exceeded")
 +        })
 +}
@@ -1259,18 +1647,27 @@ index 0000000..4d7332c
 +    let previous = sess.previous_turn_settings().await;
 +    let loaded = sess.loaded_history_model_provider().await;
 +    if context.config.model_provider_id == "openai"
-+        && loaded.as_deref().is_none_or(|provider| provider == "openai")
++        && loaded
++            .as_deref()
++            .is_none_or(|provider| provider == "openai")
 +        && previous.as_ref().is_none_or(|previous| {
 +            !previous.history_portability_debt
-+                && previous.model_provider.as_deref().is_none_or(|provider| provider == "openai")
++                && previous
++                    .model_provider
++                    .as_deref()
++                    .is_none_or(|provider| provider == "openai")
 +        })
 +    {
 +        return None;
 +    }
-+    (previous.as_ref().is_some_and(|previous| previous.history_portability_debt)
++    (previous
++        .as_ref()
++        .is_some_and(|previous| previous.history_portability_debt)
 +        || super::history_portability_transition(
-+            previous.as_ref(), loaded.as_deref(),
-+            &context.model_info().slug, &context.config.model_provider_id,
++            previous.as_ref(),
++            loaded.as_deref(),
++            &context.model_info().slug,
++            &context.config.model_provider_id,
 +        ))
 +    .then_some(sess.clone_history().await.annotated_items().len())
 +}
@@ -1320,12 +1717,19 @@ index 0000000..4d7332c
 +                true
 +            }
 +            GuardTrigger::Prevention => guard.due(
-+                context.provider.info().auto_compact_request_interval.map(std::num::NonZeroU64::get),
++                context
++                    .provider
++                    .info()
++                    .auto_compact_request_interval
++                    .map(std::num::NonZeroU64::get),
 +            ),
 +        }
 +    };
 +    if due && has_history {
-+        tracing::info!(provider, "running standalone session-turn compatibility compaction");
++        tracing::info!(
++            provider,
++            "running standalone session-turn compatibility compaction"
++        );
 +        crate::compact::run_turn_guard_compact(
 +            Arc::clone(sess),
 +            Arc::clone(context),
@@ -1343,19 +1747,22 @@ index 0000000..4d7332c
 +mod tests;
 diff --git a/codex-rs/core/src/session/turn_guard_tests.rs b/codex-rs/core/src/session/turn_guard_tests.rs
 new file mode 100644
-index 0000000..cfe793d
+index 0000000..66c9757
 --- /dev/null
 +++ b/codex-rs/core/src/session/turn_guard_tests.rs
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,57 @@
 +use super::*;
 +use pretty_assertions::assert_eq;
 +
 +#[test]
 +fn turn_guard_uses_code_and_not_localized_or_quoted_message() {
 +    for message in ["run /compact", "请压缩对话", "100", "105"] {
-+        let error = CodexErr::InvalidRequest(serde_json::json!({
-+            "error": {"code": "session_turn_limit_exceeded", "message": message}
-+        }).to_string());
++        let error = CodexErr::InvalidRequest(
++            serde_json::json!({
++                "error": {"code": "session_turn_limit_exceeded", "message": message}
++            })
++            .to_string(),
++        );
 +        assert!(is_session_turn_limit(&error));
 +    }
 +    assert!(!is_session_turn_limit(&CodexErr::InvalidRequest(
@@ -1546,10 +1953,10 @@ index d9741d0..42d895d 100644
          // Environment variable that should exist in the test environment.
 diff --git a/codex-rs/core/tests/suite/turn_guard_integration.rs b/codex-rs/core/tests/suite/turn_guard_integration.rs
 new file mode 100644
-index 0000000..91c009a
+index 0000000..5ea5c77
 --- /dev/null
 +++ b/codex-rs/core/tests/suite/turn_guard_integration.rs
-@@ -0,0 +1,294 @@
+@@ -0,0 +1,424 @@
 +use super::*;
 +use pretty_assertions::assert_eq;
 +use std::sync::Mutex;
@@ -1582,11 +1989,20 @@ index 0000000..91c009a
 +    fn respond(&self, request: &Request) -> ResponseTemplate {
 +        let body: Value = request.body_json().expect("Responses JSON");
 +        let metadata: Value = serde_json::from_str(
-+            body["client_metadata"]["x-codex-turn-metadata"].as_str().expect("metadata"),
-+        ).expect("metadata JSON");
++            body["client_metadata"]["x-codex-turn-metadata"]
++                .as_str()
++                .expect("metadata"),
++        )
++        .expect("metadata JSON");
 +        let mut state = self.state.lock().unwrap();
-+        let thread_id = metadata["thread_id"].as_str().expect("thread id").to_owned();
-+        assert_eq!(state.request_thread_id.get_or_insert(thread_id.clone()), &thread_id);
++        let thread_id = metadata["thread_id"]
++            .as_str()
++            .expect("thread id")
++            .to_owned();
++        assert_eq!(
++            state.request_thread_id.get_or_insert(thread_id.clone()),
++            &thread_id
++        );
 +        let compact = metadata["request_kind"] == "compaction";
 +        if compact {
 +            // Simulate a provider where inline Auto Compact does not reset the
@@ -1594,13 +2010,22 @@ index 0000000..91c009a
 +            let standalone = metadata["compaction"]["phase"] == "standalone_turn"
 +                && metadata["compaction"]["trigger"] == "manual";
 +            if standalone && !self.reject_compact {
-+                assert!(metadata["turn_id"].as_str().unwrap().starts_with("turn-guard-"));
++                assert!(
++                    metadata["turn_id"]
++                        .as_str()
++                        .unwrap()
++                        .starts_with("turn-guard-")
++                );
 +                state.count = 0;
 +                state.resets += 1;
 +                state.summary_expected = true;
-+                return ResponseTemplate::new(200).insert_header("content-type", "text/event-stream")
++                return ResponseTemplate::new(200)
++                    .insert_header("content-type", "text/event-stream")
 +                    .set_body_string(sse(vec![
-+                        ev_assistant_message("summary", "KEEP_SENTINEL: resumable work and tool receipts"),
++                        ev_assistant_message(
++                            "summary",
++                            "KEEP_SENTINEL: resumable work and tool receipts",
++                        ),
 +                        ev_completed("compact-ok"),
 +                    ]));
 +            }
@@ -1611,7 +2036,8 @@ index 0000000..91c009a
 +                }}));
 +            }
 +            state.inline_compacts += 1;
-+            return ResponseTemplate::new(200).insert_header("content-type", "text/event-stream")
++            return ResponseTemplate::new(200)
++                .insert_header("content-type", "text/event-stream")
 +                .set_body_string(sse(vec![
 +                    ev_assistant_message("inline-summary", "KEEP_SENTINEL inline summary"),
 +                    ev_completed("inline-ok"),
@@ -1619,23 +2045,33 @@ index 0000000..91c009a
 +        }
 +        if state.count >= self.limit {
 +            state.rejected += 1;
-+            let message = format!("This conversation has reached {} model turns. Run /compact to continue with a summarized context, or /new to start a new session.", self.limit);
++            let message = format!(
++                "This conversation has reached {} model turns. Run /compact to continue with a summarized context, or /new to start a new session.",
++                self.limit
++            );
 +            if self.http_error {
 +                return ResponseTemplate::new(400).set_body_json(json!({"error": {
 +                    "code": "session_turn_limit_exceeded", "message": message,
 +                }}));
 +            }
-+            return ResponseTemplate::new(200).insert_header("content-type", "text/event-stream")
-+                .set_body_string(sse_failed("limited", "session_turn_limit_exceeded", &message));
++            return ResponseTemplate::new(200)
++                .insert_header("content-type", "text/event-stream")
++                .set_body_string(sse_failed(
++                    "limited",
++                    "session_turn_limit_exceeded",
++                    &message,
++                ));
 +        }
 +        if state.summary_expected {
 +            assert!(body["input"].to_string().contains("KEEP_SENTINEL"));
 +            state.summary_expected = false;
 +        }
 +        state.count += 1;
-+        ResponseTemplate::new(200).insert_header("content-type", "text/event-stream")
++        ResponseTemplate::new(200)
++            .insert_header("content-type", "text/event-stream")
 +            .set_body_string(sse(vec![
-+                ev_assistant_message("reply", "KEEP_SENTINEL"), ev_completed("ok"),
++                ev_assistant_message("reply", "KEEP_SENTINEL"),
++                ev_completed("ok"),
 +            ]))
 +    }
 +}
@@ -1643,38 +2079,64 @@ index 0000000..91c009a
 +async fn exercise_provider(provider_id: &str, limit: u64, interval: Option<u64>, http_error: bool) {
 +    let server = start_mock_server().await;
 +    let state = Arc::new(Mutex::new(ProviderState::default()));
-+    Mock::given(method("POST")).and(path("/v1/responses"))
-+        .respond_with(LimitedProvider {state: Arc::clone(&state), limit, reject_compact: false, http_error})
-+        .mount(&server).await;
++    Mock::given(method("POST"))
++        .and(path("/v1/responses"))
++        .respond_with(LimitedProvider {
++            state: Arc::clone(&state),
++            limit,
++            reject_compact: false,
++            http_error,
++        })
++        .mount(&server)
++        .await;
 +    let mut provider = non_openai_model_provider(&server);
 +    provider.auto_compact_request_interval = interval.and_then(std::num::NonZeroU64::new);
 +    let id = provider_id.to_owned();
-+    let test = test_codex().with_config(move |config| {
-+        config.model_provider = provider;
-+        config.model_provider_id = id;
-+        config.model_auto_compact_token_limit = Some(10_000_000);
-+        set_test_compact_prompt(config);
-+    }).build_with_auto_env(&server).await.expect("test Codex");
++    let test = test_codex()
++        .with_config(move |config| {
++            config.model_provider = provider;
++            config.model_provider_id = id;
++            config.model_auto_compact_token_limit = Some(10_000_000);
++            set_test_compact_prompt(config);
++        })
++        .build_with_auto_env(&server)
++        .await
++        .expect("test Codex");
 +    for i in 0..(limit * 3 + 20) {
-+        test.codex.start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
-+            text: format!("KEEP_SENTINEL; continue step {i}"), text_elements: Vec::new(),
-+        }])).await.expect("submit turn");
++        test.codex
++            .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
++                text: format!("KEEP_SENTINEL; continue step {i}"),
++                text_elements: Vec::new(),
++            }]))
++            .await
++            .expect("submit turn");
 +        wait_for_event(&test.codex, |event| {
-+            assert!(!matches!(event, EventMsg::Error(_)), "unexpected error: {event:?}");
++            assert!(
++                !matches!(event, EventMsg::Error(_)),
++                "unexpected error: {event:?}"
++            );
 +            matches!(event, EventMsg::TurnComplete(_))
-+        }).await;
++        })
++        .await;
 +    }
 +    let state = state.lock().unwrap();
 +    assert!(state.resets >= 3, "multiple resets required");
-+    if interval.is_some() { assert_eq!(state.rejected, 0); }
-+    else { assert!(state.rejected > 0); }
++    if interval.is_some() {
++        assert_eq!(state.rejected, 0);
++    } else {
++        assert!(state.rejected > 0);
++    }
 +    assert!(state.request_thread_id.is_some());
 +}
 +
 +#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 +async fn turn_guard_multiple_100_105_cycles_recover_without_user_input() {
 +    // These are fixture limits, not assertions about real provider contracts.
-+    for (provider, limit, http_error) in [("xingchi", 100, true), ("omniai", 105, false), ("agentrouter", 73, true)] {
++    for (provider, limit, http_error) in [
++        ("xingchi", 100, true),
++        ("omniai", 105, false),
++        ("agentrouter", 73, true),
++    ] {
 +        exercise_provider(provider, limit, None, http_error).await;
 +    }
 +}
@@ -1690,18 +2152,33 @@ index 0000000..91c009a
 +async fn turn_guard_failed_compaction_is_bounded_and_history_remains_usable() {
 +    let server = start_mock_server().await;
 +    let state = Arc::new(Mutex::new(ProviderState::default()));
-+    Mock::given(method("POST")).and(path("/v1/responses"))
-+        .respond_with(LimitedProvider {state: Arc::clone(&state), limit: 0, reject_compact: true, http_error: true})
-+        .mount(&server).await;
++    Mock::given(method("POST"))
++        .and(path("/v1/responses"))
++        .respond_with(LimitedProvider {
++            state: Arc::clone(&state),
++            limit: 0,
++            reject_compact: true,
++            http_error: true,
++        })
++        .mount(&server)
++        .await;
 +    let mut provider = non_openai_model_provider(&server);
 +    provider.stream_max_retries = Some(0);
-+    let test = test_codex().with_config(move |config| {
-+        config.model_provider = provider;
-+        config.model_provider_id = "agentrouter".into();
-+    }).build_with_auto_env(&server).await.unwrap();
-+    test.codex.start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
-+        text: "KEEP_SENTINEL".into(), text_elements: Vec::new(),
-+    }])).await.unwrap();
++    let test = test_codex()
++        .with_config(move |config| {
++            config.model_provider = provider;
++            config.model_provider_id = "agentrouter".into();
++        })
++        .build_with_auto_env(&server)
++        .await
++        .unwrap();
++    test.codex
++        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
++            text: "KEEP_SENTINEL".into(),
++            text_elements: Vec::new(),
++        }]))
++        .await
++        .unwrap();
 +    wait_for_event(&test.codex, |event| matches!(event, EventMsg::Error(_))).await;
 +    assert_eq!(state.lock().unwrap().rejected, 2);
 +}
@@ -1709,22 +2186,38 @@ index 0000000..91c009a
 +#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 +async fn turn_guard_official_provider_does_not_opt_in() {
 +    let server = start_mock_server().await;
-+    let replies = (0..110).map(|_| sse(vec![
-+        ev_assistant_message("reply", "official path"), ev_completed("ok"),
-+    ])).collect();
++    let replies = (0..110)
++        .map(|_| {
++            sse(vec![
++                ev_assistant_message("reply", "official path"),
++                ev_completed("ok"),
++            ])
++        })
++        .collect();
 +    let requests = mount_sse_sequence(&server, replies).await;
 +    let mut provider = openai_model_provider(&server);
 +    provider.auto_compact_request_interval = std::num::NonZeroU64::new(1);
-+    let test = test_codex().with_config(move |config| {
-+        config.model_provider = provider;
-+        config.model_provider_id = "openai".into();
-+        config.model_auto_compact_token_limit = Some(10_000_000);
-+    }).build_with_auto_env(&server).await.unwrap();
++    let test = test_codex()
++        .with_config(move |config| {
++            config.model_provider = provider;
++            config.model_provider_id = "openai".into();
++            config.model_auto_compact_token_limit = Some(10_000_000);
++        })
++        .build_with_auto_env(&server)
++        .await
++        .unwrap();
 +    for _ in 0..110 {
-+        test.codex.start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
-+            text: "continue".into(), text_elements: Vec::new(),
-+        }])).await.unwrap();
-+        wait_for_event(&test.codex, |event| matches!(event, EventMsg::TurnComplete(_))).await;
++        test.codex
++            .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
++                text: "continue".into(),
++                text_elements: Vec::new(),
++            }]))
++            .await
++            .unwrap();
++        wait_for_event(&test.codex, |event| {
++            matches!(event, EventMsg::TurnComplete(_))
++        })
++        .await;
 +    }
 +    assert_eq!(requests.requests().len(), 110);
 +}
@@ -1736,18 +2229,22 @@ index 0000000..91c009a
 +    fn respond(&self, request: &Request) -> ResponseTemplate {
 +        let body: Value = request.body_json().unwrap();
 +        let metadata: Value = serde_json::from_str(
-+            body["client_metadata"]["x-codex-turn-metadata"].as_str().unwrap(),
-+        ).unwrap();
++            body["client_metadata"]["x-codex-turn-metadata"]
++                .as_str()
++                .unwrap(),
++        )
++        .unwrap();
 +        let response = self.0.respond(request);
-+        if metadata["request_kind"] == "turn"
-+            && self.0.state.lock().unwrap().count < self.0.limit
-+        {
-+            ResponseTemplate::new(200).insert_header("content-type", "text/event-stream")
++        if metadata["request_kind"] == "turn" && self.0.state.lock().unwrap().count < self.0.limit {
++            ResponseTemplate::new(200)
++                .insert_header("content-type", "text/event-stream")
 +                .set_body_string(sse(vec![
 +                    ev_assistant_message("reply", "KEEP_SENTINEL"),
 +                    ev_completed_with_tokens("token-pressure", 10_000),
 +                ]))
-+        } else { response }
++        } else {
++            response
++        }
 +    }
 +}
 +
@@ -1755,25 +2252,40 @@ index 0000000..91c009a
 +async fn turn_guard_inline_token_compacts_do_not_replace_standalone_turn_reset() {
 +    let server = start_mock_server().await;
 +    let state = Arc::new(Mutex::new(ProviderState::default()));
-+    Mock::given(method("POST")).and(path("/v1/responses"))
++    Mock::given(method("POST"))
++        .and(path("/v1/responses"))
 +        .respond_with(TokenPressure(LimitedProvider {
-+            state: Arc::clone(&state), limit: 5, reject_compact: false, http_error: true,
-+        })).mount(&server).await;
++            state: Arc::clone(&state),
++            limit: 5,
++            reject_compact: false,
++            http_error: true,
++        }))
++        .mount(&server)
++        .await;
 +    let provider = non_openai_model_provider(&server);
-+    let test = test_codex().with_config(move |config| {
-+        config.model_provider = provider;
-+        config.model_provider_id = "xingchi".into();
-+        config.model_auto_compact_token_limit = Some(9_000);
-+        set_test_compact_prompt(config);
-+    }).build_with_auto_env(&server).await.unwrap();
++    let test = test_codex()
++        .with_config(move |config| {
++            config.model_provider = provider;
++            config.model_provider_id = "xingchi".into();
++            config.model_auto_compact_token_limit = Some(9_000);
++            set_test_compact_prompt(config);
++        })
++        .build_with_auto_env(&server)
++        .await
++        .unwrap();
 +    for _ in 0..18 {
-+        test.codex.start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
-+            text: "KEEP_SENTINEL".into(), text_elements: Vec::new(),
-+        }])).await.unwrap();
++        test.codex
++            .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
++                text: "KEEP_SENTINEL".into(),
++                text_elements: Vec::new(),
++            }]))
++            .await
++            .unwrap();
 +        wait_for_event(&test.codex, |event| {
 +            assert!(!matches!(event, EventMsg::Error(_)), "{event:?}");
 +            matches!(event, EventMsg::TurnComplete(_))
-+        }).await;
++        })
++        .await;
 +    }
 +    let state = state.lock().unwrap();
 +    assert!(state.inline_compacts > 1);
@@ -1788,9 +2300,11 @@ index 0000000..91c009a
 +        let body: Value = request.body_json().unwrap();
 +        let mut step = self.0.lock().unwrap();
 +        let response = match *step {
-+            0 => ResponseTemplate::new(200).insert_header("content-type", "text/event-stream")
++            0 => ResponseTemplate::new(200)
++                .insert_header("content-type", "text/event-stream")
 +                .set_body_string(sse(vec![
-+                    ev_exec_command_call("once", "echo TOOL_RECEIPT_ONCE"), ev_completed("tool"),
++                    ev_exec_command_call("once", "echo TOOL_RECEIPT_ONCE"),
++                    ev_completed("tool"),
 +                ])),
 +            1 => {
 +                assert!(body["input"].to_string().contains("TOOL_RECEIPT_ONCE"));
@@ -1800,16 +2314,24 @@ index 0000000..91c009a
 +            }
 +            2 => {
 +                assert!(body["input"].to_string().contains("TOOL_RECEIPT_ONCE"));
-+                ResponseTemplate::new(200).insert_header("content-type", "text/event-stream")
++                ResponseTemplate::new(200)
++                    .insert_header("content-type", "text/event-stream")
 +                    .set_body_string(sse(vec![
-+                        ev_assistant_message("summary", "TOOL_RECEIPT_ONCE completed; do not execute again"),
++                        ev_assistant_message(
++                            "summary",
++                            "TOOL_RECEIPT_ONCE completed; do not execute again",
++                        ),
 +                        ev_completed("compacted"),
 +                    ]))
 +            }
 +            3 => {
 +                assert!(body["input"].to_string().contains("TOOL_RECEIPT_ONCE"));
-+                ResponseTemplate::new(200).insert_header("content-type", "text/event-stream")
-+                    .set_body_string(sse(vec![ev_assistant_message("final", "done"), ev_completed("done")]))
++                ResponseTemplate::new(200)
++                    .insert_header("content-type", "text/event-stream")
++                    .set_body_string(sse(vec![
++                        ev_assistant_message("final", "done"),
++                        ev_completed("done"),
++                    ]))
 +            }
 +            _ => panic!("unexpected request after recovery"),
 +        };
@@ -1822,24 +2344,39 @@ index 0000000..91c009a
 +async fn turn_guard_recovery_does_not_execute_completed_tool_twice() {
 +    let server = start_mock_server().await;
 +    let steps = Arc::new(Mutex::new(0));
-+    Mock::given(method("POST")).and(path("/v1/responses"))
-+        .respond_with(ToolRecovery(Arc::clone(&steps))).mount(&server).await;
++    Mock::given(method("POST"))
++        .and(path("/v1/responses"))
++        .respond_with(ToolRecovery(Arc::clone(&steps)))
++        .mount(&server)
++        .await;
 +    let provider = non_openai_model_provider(&server);
-+    let test = test_codex().with_config(move |config| {
-+        config.model_provider = provider;
-+        config.model_provider_id = "agentrouter".into();
-+        config.model_auto_compact_token_limit = Some(10_000_000);
-+    }).build_with_auto_env(&server).await.unwrap();
-+    test.codex.start_or_steer_turn(disabled_permission_user_turn(
-+        "run the requested tool once", test.config.cwd.as_path().to_path_buf(),
-+        test.session_configured.model.clone(),
-+    )).await.unwrap();
++    let test = test_codex()
++        .with_config(move |config| {
++            config.model_provider = provider;
++            config.model_provider_id = "agentrouter".into();
++            config.model_auto_compact_token_limit = Some(10_000_000);
++        })
++        .build_with_auto_env(&server)
++        .await
++        .unwrap();
++    test.codex
++        .start_or_steer_turn(disabled_permission_user_turn(
++            "run the requested tool once",
++            test.config.cwd.as_path().to_path_buf(),
++            test.session_configured.model.clone(),
++        ))
++        .await
++        .unwrap();
 +    let mut executions = 0;
 +    loop {
 +        let event = test.codex.next_event().await.unwrap();
 +        assert!(!matches!(event.msg, EventMsg::Error(_)), "{event:?}");
-+        if matches!(event.msg, EventMsg::ExecCommandEnd(_)) { executions += 1; }
-+        if matches!(event.msg, EventMsg::TurnComplete(_)) { break; }
++        if matches!(event.msg, EventMsg::ExecCommandEnd(_)) {
++            executions += 1;
++        }
++        if matches!(event.msg, EventMsg::TurnComplete(_)) {
++            break;
++        }
 +    }
 +    assert_eq!(executions, 1);
 +    assert_eq!(*steps.lock().unwrap(), 4);
@@ -1962,20 +2499,22 @@ index d08af0f..63dbcfa 100644
              aws: Some(ModelProviderAwsAuthInfo {
                  profile: Some("codex-bedrock".to_string()),
 diff --git a/codex-rs/model-provider/src/provider.rs b/codex-rs/model-provider/src/provider.rs
-index 027850b..7d17280 100644
+index 027850b..58993f8 100644
 --- a/codex-rs/model-provider/src/provider.rs
 +++ b/codex-rs/model-provider/src/provider.rs
-@@ -219,6 +219,9 @@ pub trait ModelProvider: fmt::Debug + Send + Sync {
+@@ -219,6 +219,11 @@ pub trait ModelProvider: fmt::Debug + Send + Sync {
  
      /// Maps an API client error into the provider's user-facing error representation.
      fn map_api_error(&self, error: ApiError) -> CodexErr {
 +        let error = if self.info().is_openai() {
 +            error.with_original_session_limit_message()
-+        } else { error };
++        } else {
++            error
++        };
          codex_api::map_api_error(error)
      }
  
-@@ -568,6 +571,8 @@ mod tests {
+@@ -568,6 +573,8 @@ mod tests {
  
      fn provider_for(base_url: String) -> ModelProviderInfo {
          ModelProviderInfo {
@@ -1984,7 +2523,7 @@ index 027850b..7d17280 100644
              name: "mock".into(),
              base_url: Some(base_url),
              env_key: None,
-@@ -664,6 +669,8 @@ mod tests {
+@@ -664,6 +671,8 @@ mod tests {
              ),
              (
                  ModelProviderInfo {
@@ -1993,7 +2532,7 @@ index 027850b..7d17280 100644
                      name: "Azure".to_string(),
                      base_url: Some("https://example.com/openai".to_string()),
                      ..ModelProviderInfo::default()
-@@ -672,6 +679,8 @@ mod tests {
+@@ -672,6 +681,8 @@ mod tests {
              ),
              (
                  ModelProviderInfo {
@@ -2002,7 +2541,7 @@ index 027850b..7d17280 100644
                      name: "Custom".to_string(),
                      base_url: Some("https://example.openai.azure.com/openai/v1".to_string()),
                      ..ModelProviderInfo::default()
-@@ -1003,6 +1012,8 @@ mod tests {
+@@ -1003,6 +1014,8 @@ mod tests {
      fn custom_non_openai_provider_returns_no_account_state() {
          let provider = create_model_provider(
              ModelProviderInfo {
@@ -2011,7 +2550,7 @@ index 027850b..7d17280 100644
                  name: "Custom".to_string(),
                  base_url: Some("http://localhost:1234/v1".to_string()),
                  wire_api: WireApi::Responses,
-@@ -1211,3 +1222,7 @@ mod tests {
+@@ -1211,3 +1224,7 @@ mod tests {
          );
      }
  }
@@ -2021,29 +2560,36 @@ index 027850b..7d17280 100644
 +mod provider_compat_tests;
 diff --git a/codex-rs/model-provider/src/provider_compat_tests.rs b/codex-rs/model-provider/src/provider_compat_tests.rs
 new file mode 100644
-index 0000000..d83f162
+index 0000000..bcf36e6
 --- /dev/null
 +++ b/codex-rs/model-provider/src/provider_compat_tests.rs
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,27 @@
 +use super::*;
 +use codex_protocol::error::CodexErrorDetails;
 +
 +#[test]
 +fn turn_guard_official_provider_keeps_original_stream_error_text() {
 +    let provider = create_model_provider(
-+        ModelProviderInfo::create_openai_provider(/*base_url*/ None), /*auth_manager*/ None,
++        ModelProviderInfo::create_openai_provider(/*base_url*/ None),
++        /*auth_manager*/ None,
 +    );
 +    let error = provider.map_api_error(ApiError::Retryable {
 +        message: serde_json::json!({"error": {
 +            "code": "session_turn_limit_exceeded", "message": "original message",
-+        }}).to_string(),
++        }})
++        .to_string(),
 +        delay: None,
 +    });
-+    assert!(matches!(error.details(), CodexErrorDetails::Stream(message) if message == "original message"));
++    assert!(
++        matches!(error.details(), CodexErrorDetails::Stream(message) if message == "original message")
++    );
 +    let ordinary = provider.map_api_error(ApiError::Retryable {
-+        message: "ordinary reconnect".into(), delay: None,
++        message: "ordinary reconnect".into(),
++        delay: None,
 +    });
-+    assert!(matches!(ordinary.details(), CodexErrorDetails::Stream(message) if message == "ordinary reconnect"));
++    assert!(
++        matches!(ordinary.details(), CodexErrorDetails::Stream(message) if message == "ordinary reconnect")
++    );
 +}
 diff --git a/codex-rs/tui/src/app/tests/recap_generation_tests.rs b/codex-rs/tui/src/app/tests/recap_generation_tests.rs
 index ff3992f..58cef7e 100644
