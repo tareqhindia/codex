@@ -164,6 +164,15 @@ jobs:
           just test -p codex-core -p codex-app-server -p codex-model-provider-info -p codex-model-provider -p codex-api --test-threads 1 -E 'test(turn_guard_) | test(provider_selection_)' *>&1 | Tee-Object rescue-evidence/combined-tests.log
           if ($LASTEXITCODE -ne 0) { throw 'Combined fix tests failed' }
 
+      - name: Build code-mode helper required by reconnect regressions
+        working-directory: codex-rs
+        run: |
+          cargo build --locked --target x86_64-pc-windows-msvc --bin codex-code-mode-host *>&1 | Tee-Object ../rescue-evidence/code-mode-helper-build.log
+          if ($LASTEXITCODE -ne 0) { throw 'Code-mode helper build failed' }
+          $helper = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/debug/codex-code-mode-host.exe'
+          if (-not (Test-Path -LiteralPath $helper)) { throw 'Code-mode helper executable missing' }
+          Get-FileHash -LiteralPath $helper -Algorithm SHA256 | Select-Object Path,Hash | ConvertTo-Json | Set-Content ../rescue-evidence/code-mode-helper.json -Encoding utf8
+
       - name: Compact, portability and Retry regressions
         run: |
           just test -p codex-core -p codex-app-server -p codex-model-provider-info -p codex-model-provider -p codex-api --test-threads 1 -E 'test(compact) | test(portability) | test(retry) | test(reconnect) | test(thread_settings_update)' *>&1 | Tee-Object rescue-evidence/regressions.log
