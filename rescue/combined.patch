@@ -1085,7 +1085,7 @@ index b6a033d..4960476 100644
          }
 diff --git a/codex-rs/core/src/session/turn_guard.rs b/codex-rs/core/src/session/turn_guard.rs
 new file mode 100644
-index 0000000..e6d8a36
+index 0000000..4d7332c
 --- /dev/null
 +++ b/codex-rs/core/src/session/turn_guard.rs
 @@ -0,0 +1,179 @@
@@ -1204,7 +1204,7 @@ index 0000000..e6d8a36
 +
 +pub(crate) async fn initialize(sess: &Session, context: &TurnContext) {
 +    if enabled(&context.config.model_provider_id) {
-+        let has_history = !sess.clone_history().await.raw_items().is_empty();
++        let has_history = sess.clone_history().await.raw_items().len() != 0;
 +        sess.state.lock().await.session_turn_guard.select(
 +            &context.config.model_provider_id,
 +            &context.model_info().slug,
@@ -1236,7 +1236,7 @@ index 0000000..e6d8a36
 +    if !enabled(provider) {
 +        return Ok(false);
 +    }
-+    let has_history = !sess.clone_history().await.raw_items().is_empty();
++    let has_history = sess.clone_history().await.raw_items().len() != 0;
 +    let due = {
 +        let mut state = sess.state.lock().await;
 +        let guard = &mut state.session_turn_guard;
