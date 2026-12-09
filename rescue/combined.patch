@@ -633,10 +633,10 @@ index c1b6269..21a5b9a 100644
          requires_openai_auth: true,
 diff --git a/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs b/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs
 new file mode 100644
-index 0000000..1f200d7
+index 0000000..92210fb
 --- /dev/null
 +++ b/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs
-@@ -0,0 +1,388 @@
+@@ -0,0 +1,405 @@
 +use super::*;
 +use codex_app_server_protocol::ModelListResponse;
 +use codex_app_server_protocol::ThreadCompactStartParams;
@@ -722,6 +722,22 @@ index 0000000..1f200d7
 +        .await?;
 +    let _: ThreadCompactStartResponse = timeout(WAIT, mcp.read_response(id)).await??;
 +    completed(mcp).await
++}
++
++async fn wait_for_active_turn(mcp: &mut TestAppServer) -> Result<()> {
++    loop {
++        let notification = timeout(
++            WAIT,
++            mcp.read_stream_until_notification_message("thread/status/changed"),
++        )
++        .await??;
++        let notification = serde_json::to_value(notification)?;
++        if notification.pointer("/params/status/type").and_then(Value::as_str)
++            == Some("active")
++        {
++            return Ok(());
++        }
++    }
 +}
 +
 +#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -908,7 +924,7 @@ index 0000000..1f200d7
 +    let codex_home = TempDir::new()?;
 +    MockResponsesConfig::new(&original.uri()).with_model_provider("xingchi")
 +        .with_provider_name("xingchi")
-+        .with_provider_config("picker_models = ['mock-model']\nstream_max_retries = 0")
++        .with_provider_config("picker_models = ['mock-model']")
 +        .with_root_config("compact_prompt = 'compact'\nmodel_auto_compact_token_limit = 10000000")
 +        .with_extra_config(&format!("[model_providers.omniai]\nname = 'omniai'\nbase_url = '{}/v1'\nwire_api = 'responses'\npicker_models = ['mock-model']", alternate.uri()))
 +        .write(codex_home.path())?;
@@ -998,6 +1014,7 @@ index 0000000..1f200d7
 +        .await?;
 +    let thread = start_thread(&mut mcp).await?.thread;
 +    start_text_turn(&mut mcp, thread.id.clone()).await?;
++    wait_for_active_turn(&mut mcp).await?;
 +    let id = mcp
 +        .send_thread_settings_update_request(ThreadSettingsUpdateParams {
 +            thread_id: thread.id.clone(),
