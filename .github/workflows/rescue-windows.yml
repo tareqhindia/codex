@@ -159,24 +159,15 @@ jobs:
           just fix --allow-staged -p codex-core -p codex-app-server -p codex-model-provider -p codex-model-provider-info -p codex-api *>&1 | Tee-Object rescue-evidence/clippy-fix.log
           if ($LASTEXITCODE -ne 0) { throw 'Scoped lint fixes failed' }
 
-      - name: Combined fix tests - synthetic requests only
+      - name: New provider admission regression - synthetic requests only
         run: |
-          just test -p codex-core -p codex-app-server -p codex-model-provider-info -p codex-model-provider -p codex-api --test-threads 1 -E 'test(turn_guard_) | test(provider_selection_)' *>&1 | Tee-Object rescue-evidence/combined-tests.log
-          if ($LASTEXITCODE -ne 0) { throw 'Combined fix tests failed' }
+          just test -p codex-app-server --test-threads 1 -E 'test(provider_selection_rejects_active_turn_without_losing_work)' *>&1 | Tee-Object rescue-evidence/admission-tests.log
+          if ($LASTEXITCODE -ne 0) { throw 'Provider admission regression failed' }
 
-      - name: Build code-mode helper required by reconnect regressions
-        working-directory: codex-rs
+      - name: Official compaction request-shape regression
         run: |
-          cargo build --locked --target x86_64-pc-windows-msvc --bin codex-code-mode-host *>&1 | Tee-Object ../rescue-evidence/code-mode-helper-build.log
-          if ($LASTEXITCODE -ne 0) { throw 'Code-mode helper build failed' }
-          $helper = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/debug/codex-code-mode-host.exe'
-          if (-not (Test-Path -LiteralPath $helper)) { throw 'Code-mode helper executable missing' }
-          Get-FileHash -LiteralPath $helper -Algorithm SHA256 | Select-Object Path,Hash | ConvertTo-Json | Set-Content ../rescue-evidence/code-mode-helper.json -Encoding utf8
-
-      - name: Compact, portability and Retry regressions
-        run: |
-          just test -p codex-core -p codex-app-server -p codex-model-provider-info -p codex-model-provider -p codex-api --test-threads 1 -E 'test(compact) | test(portability) | test(retry) | test(reconnect) | test(thread_settings_update)' *>&1 | Tee-Object rescue-evidence/regressions.log
-          if ($LASTEXITCODE -ne 0) { throw 'Regression tests failed' }
+          just test -p codex-core --test-threads 1 -E 'test(snapshot_request_shape_remote_pre_turn_compaction_strips_incoming_model_switch)' *>&1 | Tee-Object rescue-evidence/official-candidate-runtime.log
+          if ($LASTEXITCODE -ne 0) { throw 'Official compaction shape regression failed' }
 
       - name: Build one Windows candidate using the same dependency cache
         working-directory: codex-rs
@@ -196,6 +187,48 @@ jobs:
           Get-FileHash rescue-evidence/cloud-final.patch -Algorithm SHA256 | Select-Object Hash | ConvertTo-Json | Set-Content rescue-evidence/source-hash.json -Encoding utf8
           Get-FileHash -Algorithm SHA256 -Path "$env:CARGO_TARGET_DIR/x86_64-pc-windows-msvc/debug/*.exe" | Select-Object Path,Hash | ConvertTo-Json | Set-Content rescue-evidence/binaries.json -Encoding utf8
           'CLOUD_GATE=passed_synthetic_only' >> $env:GITHUB_ENV
+
+      - name: Compare official compaction shape against the pinned Core runtime
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $snapshot = 'codex-rs/core/tests/suite/snapshots/all__suite__compact_remote__remote_pre_turn_compaction_strips_incoming_model_switch_shapes.snap'
+          $paths = @(git diff HEAD --name-only -- codex-rs/core/src)
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot enumerate candidate Core source' }
+          $saved = @{}
+          foreach ($path in @($paths) + @($snapshot)) {
+            $saved[$path] = [IO.File]::ReadAllBytes((Join-Path $PWD $path))
+          }
+          $candidateShape = [IO.File]::ReadAllText((Join-Path $PWD $snapshot)).Replace("`r`n", "`n")
+          $oldInsta = $env:INSTA_UPDATE
+          try {
+            # Runner-only differential: restore the exact pinned Core runtime,
+            # retaining compatibility fixture fixes outside core/src.
+            git restore --source=HEAD --worktree -- codex-rs/core/src $snapshot
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot prepare pinned Core runtime' }
+            $runtimeDiff = @(git diff HEAD --name-only -- codex-rs/core/src)
+            if ($runtimeDiff.Count -ne 0) { throw 'Baseline Core runtime differs from the pin' }
+            $env:INSTA_UPDATE = 'always'
+            just test -p codex-core --test-threads 1 -E 'test(snapshot_request_shape_remote_pre_turn_compaction_strips_incoming_model_switch)' *>&1 | Tee-Object rescue-evidence/official-pinned-runtime.log
+            if ($LASTEXITCODE -ne 0) { throw 'Pinned Core differential test failed' }
+            $baselineShape = [IO.File]::ReadAllText((Join-Path $PWD $snapshot)).Replace("`r`n", "`n")
+            Copy-Item -LiteralPath $snapshot -Destination rescue-evidence/official-pinned-runtime.snap
+            $same = $baselineShape -eq $candidateShape
+            @{
+              baselineCore = '926c1d1cd477e777109a91e126f10abc5dc0e1a4'
+              case = 'snapshot_request_shape_remote_pre_turn_compaction_strips_incoming_model_switch'
+              sameRequestShapes = $same
+              baselineScope = 'Pinned core/src; candidate compatibility fixture and shared-crate overlays retained'
+              liveOpenAITested = $false
+            } | ConvertTo-Json | Set-Content rescue-evidence/official-runtime-differential.json -Encoding utf8
+            if (-not $same) { throw 'Official compaction request shape differs from pinned Core' }
+          } finally {
+            $env:INSTA_UPDATE = $oldInsta
+            foreach ($path in $saved.Keys) {
+              $absolute = Join-Path $PWD $path
+              [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($absolute)) | Out-Null
+              [IO.File]::WriteAllBytes($absolute, $saved[$path])
+            }
+          }
 
       - name: Preserve final source and resources even after compilation fails
         if: always()

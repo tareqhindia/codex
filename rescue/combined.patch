@@ -346,7 +346,7 @@ index 0000000..ab8c399
 +    assert_eq!(model.as_deref(), Some("gpt-test"));
 +}
 diff --git a/codex-rs/app-server/src/request_processors/thread_processor.rs b/codex-rs/app-server/src/request_processors/thread_processor.rs
-index fe4bec3..66297e5 100644
+index fe4bec3..09f8338 100644
 --- a/codex-rs/app-server/src/request_processors/thread_processor.rs
 +++ b/codex-rs/app-server/src/request_processors/thread_processor.rs
 @@ -460,6 +460,163 @@ enum RunningThreadResumeResult {
@@ -373,14 +373,14 @@ index fe4bec3..66297e5 100644
 +            .map_err(|error| internal_error(format!("runtime gate closed: {error}")))?;
 +        let (thread_id, thread) = self.load_thread(thread_id).await?;
 +        ensure_direct_input_allowed(thread.as_ref()).await?;
-+        if matches!(thread.agent_status().await, AgentStatus::Running) {
-+            return Err(invalid_request(
-+                "wait for the active turn before switching providers",
-+            ));
-+        }
 +        let current_config = thread.config().await;
 +        if current_config.model_provider_id == provider_id {
 +            return Ok(permit);
++        }
++        if thread.has_active_turn().await {
++            return Err(invalid_request(
++                "wait for the active turn before switching providers",
++            ));
 +        }
 +        let target = current_config
 +            .model_providers
@@ -633,10 +633,10 @@ index c1b6269..21a5b9a 100644
          requires_openai_auth: true,
 diff --git a/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs b/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs
 new file mode 100644
-index 0000000..92210fb
+index 0000000..281ea1b
 --- /dev/null
 +++ b/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs
-@@ -0,0 +1,405 @@
+@@ -0,0 +1,417 @@
 +use super::*;
 +use codex_app_server_protocol::ModelListResponse;
 +use codex_app_server_protocol::ThreadCompactStartParams;
@@ -1014,7 +1014,8 @@ index 0000000..92210fb
 +        .await?;
 +    let thread = start_thread(&mut mcp).await?.thread;
 +    start_text_turn(&mut mcp, thread.id.clone()).await?;
-+    wait_for_active_turn(&mut mcp).await?;
++    // Switch immediately after admission, before waiting for the asynchronous
++    // status notification. A stale idle notification must not permit shutdown.
 +    let id = mcp
 +        .send_thread_settings_update_request(ThreadSettingsUpdateParams {
 +            thread_id: thread.id.clone(),
@@ -1028,6 +1029,17 @@ index 0000000..92210fb
 +    )
 +    .await??;
 +    assert!(error.error.message.contains("wait for the active turn"));
++    wait_for_active_turn(&mut mcp).await?;
++    // Selecting the current provider uses the existing settings path and must
++    // not be rejected as a runtime replacement while the turn is active.
++    let id = mcp
++        .send_thread_settings_update_request(ThreadSettingsUpdateParams {
++            thread_id: thread.id.clone(),
++            model: Some("codex-provider:xingchi:mock-model".into()),
++            ..Default::default()
++        })
++        .await?;
++    let _: ThreadSettingsUpdateResponse = timeout(WAIT, mcp.read_response(id)).await??;
 +    completed(&mut mcp).await?;
 +    assert!(alternate.received_requests().await.unwrap().is_empty());
 +    let id = mcp
@@ -1148,6 +1160,23 @@ index 8d5b8fe..98cb8eb 100644
              name: "Local".to_string(),
              base_url: Some("http://127.0.0.1:8061/api/codex".to_string()),
              env_key: None,
+diff --git a/codex-rs/core/src/codex_thread.rs b/codex-rs/core/src/codex_thread.rs
+index a2ec9fb..494db0f 100644
+--- a/codex-rs/core/src/codex_thread.rs
++++ b/codex-rs/core/src/codex_thread.rs
+@@ -574,6 +574,12 @@ impl CodexThread {
+         self.io.agent_status().await
+     }
+ 
++    /// Read Core's admitted turn state without waiting for status notifications.
++    /// Callers coordinating runtime replacement must also serialize turn admission.
++    pub async fn has_active_turn(&self) -> bool {
++        self.session.active_turn.lock().await.is_some()
++    }
++
+     pub async fn list_background_terminals(&self) -> Vec<BackgroundTerminalInfo> {
+         self.session.list_background_terminals().await
+     }
 diff --git a/codex-rs/core/src/compact.rs b/codex-rs/core/src/compact.rs
 index c1a5f0b..616c762 100644
 --- a/codex-rs/core/src/compact.rs
@@ -1987,10 +2016,10 @@ index d9741d0..42d895d 100644
          // Environment variable that should exist in the test environment.
 diff --git a/codex-rs/core/tests/suite/turn_guard_integration.rs b/codex-rs/core/tests/suite/turn_guard_integration.rs
 new file mode 100644
-index 0000000..5ea5c77
+index 0000000..7a61c23
 --- /dev/null
 +++ b/codex-rs/core/tests/suite/turn_guard_integration.rs
-@@ -0,0 +1,424 @@
+@@ -0,0 +1,426 @@
 +use super::*;
 +use pretty_assertions::assert_eq;
 +use std::sync::Mutex;
@@ -2028,7 +2057,7 @@ index 0000000..5ea5c77
 +                .expect("metadata"),
 +        )
 +        .expect("metadata JSON");
-+        let mut state = self.state.lock().unwrap();
++        let mut state = self.state.lock().expect("provider state lock");
 +        let thread_id = metadata["thread_id"]
 +            .as_str()
 +            .expect("thread id")
@@ -2047,7 +2076,7 @@ index 0000000..5ea5c77
 +                assert!(
 +                    metadata["turn_id"]
 +                        .as_str()
-+                        .unwrap()
++                        .expect("standalone compaction turn id")
 +                        .starts_with("turn-guard-")
 +                );
 +                state.count = 0;
@@ -2153,7 +2182,7 @@ index 0000000..5ea5c77
 +        })
 +        .await;
 +    }
-+    let state = state.lock().unwrap();
++    let state = state.lock().expect("provider state lock");
 +    assert!(state.resets >= 3, "multiple resets required");
 +    if interval.is_some() {
 +        assert_eq!(state.rejected, 0);
@@ -2261,15 +2290,17 @@ index 0000000..5ea5c77
 +
 +impl Respond for TokenPressure {
 +    fn respond(&self, request: &Request) -> ResponseTemplate {
-+        let body: Value = request.body_json().unwrap();
++        let body: Value = request.body_json().expect("Responses JSON");
 +        let metadata: Value = serde_json::from_str(
 +            body["client_metadata"]["x-codex-turn-metadata"]
 +                .as_str()
-+                .unwrap(),
++                .expect("turn metadata"),
 +        )
-+        .unwrap();
++        .expect("turn metadata JSON");
 +        let response = self.0.respond(request);
-+        if metadata["request_kind"] == "turn" && self.0.state.lock().unwrap().count < self.0.limit {
++        if metadata["request_kind"] == "turn"
++            && self.0.state.lock().expect("provider state lock").count < self.0.limit
++        {
 +            ResponseTemplate::new(200)
 +                .insert_header("content-type", "text/event-stream")
 +                .set_body_string(sse(vec![
@@ -2331,8 +2362,8 @@ index 0000000..5ea5c77
 +
 +impl Respond for ToolRecovery {
 +    fn respond(&self, request: &Request) -> ResponseTemplate {
-+        let body: Value = request.body_json().unwrap();
-+        let mut step = self.0.lock().unwrap();
++        let body: Value = request.body_json().expect("Responses JSON");
++        let mut step = self.0.lock().expect("tool recovery step lock");
 +        let response = match *step {
 +            0 => ResponseTemplate::new(200)
 +                .insert_header("content-type", "text/event-stream")
