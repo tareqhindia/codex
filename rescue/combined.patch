@@ -1,5 +1,5 @@
 diff --git a/codex-rs/app-server/src/message_processor.rs b/codex-rs/app-server/src/message_processor.rs
-index e838e57..e36b0e1 100644
+index e838e57..416d703 100644
 --- a/codex-rs/app-server/src/message_processor.rs
 +++ b/codex-rs/app-server/src/message_processor.rs
 @@ -1126,7 +1126,14 @@ impl MessageProcessor {
@@ -47,36 +47,43 @@ index e838e57..e36b0e1 100644
 +                    &mut params.model, &mut params.collaboration_mode,
 +                )?
 +                {
-+                    self.thread_processor.select_provider_model(
++                    let permit = self.thread_processor.select_provider_model(
 +                        &request_id, &params.thread_id, &provider, &model,
 +                        app_server_client_name.clone(), client_version.clone(),
 +                    ).await?;
-+                    self.turn_processor.thread_settings_update(&request_id, params).await
++                    self.turn_processor.thread_settings_update(&request_id, params, Some(permit)).await
 +                } else {
 +                    self.turn_processor
-+                        .thread_settings_update(&request_id, params)
++                        .thread_settings_update(&request_id, params, /*runtime_permit*/ None)
 +                        .await
 +                }
              }
              ClientRequest::ThreadMemoryModeSet { params, .. } => {
                  self.thread_processor.thread_memory_mode_set(params).await
-@@ -1459,7 +1484,15 @@ impl MessageProcessor {
+@@ -1459,13 +1484,22 @@ impl MessageProcessor {
                      .mock_experimental_method(params)
                      .await
              }
 -            ClientRequest::TurnStart { params, .. } => {
 +            ClientRequest::TurnStart { mut params, .. } => {
-+                if let Some((provider, model)) = crate::request_processors::provider_selection::normalize(
++                let runtime_permit = if let Some((provider, model)) = crate::request_processors::provider_selection::normalize(
 +                    &mut params.model, &mut params.collaboration_mode,
 +                )? {
-+                    self.thread_processor.select_provider_model(
++                    Some(self.thread_processor.select_provider_model(
 +                        &request_id, &params.thread_id, &provider, &model,
 +                        app_server_client_name.clone(), client_version.clone(),
-+                    ).await?;
-+                }
++                    ).await?)
++                } else { None };
                  self.turn_processor
                      .turn_start(
                          request_id.clone(),
+                         params,
+                         app_server_client_name.clone(),
+                         client_version.clone(),
++                        runtime_permit,
+                     )
+                     .await
+             }
 diff --git a/codex-rs/app-server/src/request_processors.rs b/codex-rs/app-server/src/request_processors.rs
 index 4b22aca..5db48e9 100644
 --- a/codex-rs/app-server/src/request_processors.rs
@@ -248,10 +255,10 @@ index 0000000..4caf563
 +    assert_eq!(model.as_deref(), Some("gpt-test"));
 +}
 diff --git a/codex-rs/app-server/src/request_processors/thread_processor.rs b/codex-rs/app-server/src/request_processors/thread_processor.rs
-index fe4bec3..5237cba 100644
+index fe4bec3..f094d74 100644
 --- a/codex-rs/app-server/src/request_processors/thread_processor.rs
 +++ b/codex-rs/app-server/src/request_processors/thread_processor.rs
-@@ -460,6 +460,108 @@ enum RunningThreadResumeResult {
+@@ -460,6 +460,109 @@ enum RunningThreadResumeResult {
  }
  
  impl ThreadRequestProcessor {
@@ -266,8 +273,9 @@ index fe4bec3..5237cba 100644
 +        model: &str,
 +        client_name: Option<String>,
 +        client_version: Option<String>,
-+    ) -> Result<(), JSONRPCErrorError> {
-+        let _permit = self.acquire_thread_list_state_permit().await?;
++    ) -> Result<tokio::sync::OwnedSemaphorePermit, JSONRPCErrorError> {
++        let permit = self.thread_list_state_permit.clone().acquire_owned().await
++            .map_err(|error| internal_error(format!("runtime gate closed: {error}")))?;
 +        let (thread_id, thread) = self.load_thread(thread_id).await?;
 +        ensure_direct_input_allowed(thread.as_ref()).await?;
 +        if matches!(thread.agent_status().await, AgentStatus::Running) {
@@ -275,7 +283,7 @@ index fe4bec3..5237cba 100644
 +        }
 +        let current_config = thread.config().await;
 +        if current_config.model_provider_id == provider_id {
-+            return Ok(());
++            return Ok(permit);
 +        }
 +        let target = current_config.model_providers.get(provider_id)
 +            .ok_or_else(|| invalid_request("provider is not configured"))?;
@@ -354,13 +362,13 @@ index fe4bec3..5237cba 100644
 +                ),
 +            ).await;
 +        }
-+        Ok(())
++        Ok(permit)
 +    }
 +
      #[allow(clippy::too_many_arguments)]
      pub(crate) fn new(
          auth_manager: Arc<AuthManager>,
-@@ -2280,8 +2382,13 @@ impl ThreadRequestProcessor {
+@@ -2280,8 +2383,13 @@ impl ThreadRequestProcessor {
              thread_status,
              /*has_live_in_progress_turn*/ false,
          );
@@ -376,7 +384,7 @@ index fe4bec3..5237cba 100644
          Ok(ThreadRevertResponse {
              thread,
              turns_backwards_cursor,
-@@ -2356,7 +2463,7 @@ impl ThreadRequestProcessor {
+@@ -2356,7 +2464,7 @@ impl ThreadRequestProcessor {
          params: ThreadCompactStartParams,
      ) -> Result<ThreadCompactStartResponse, JSONRPCErrorError> {
          let ThreadCompactStartParams { thread_id } = params;
@@ -399,28 +407,45 @@ index 09b54eb..b65e5c4 100644
              base_url: Some("http://127.0.0.1:8061/api/codex".to_string()),
              env_key: None,
 diff --git a/codex-rs/app-server/src/request_processors/turn_processor.rs b/codex-rs/app-server/src/request_processors/turn_processor.rs
-index aec4870..583ff64 100644
+index aec4870..1314004 100644
 --- a/codex-rs/app-server/src/request_processors/turn_processor.rs
 +++ b/codex-rs/app-server/src/request_processors/turn_processor.rs
-@@ -518,6 +518,9 @@ impl TurnRequestProcessor {
+@@ -170,7 +170,13 @@ impl TurnRequestProcessor {
+         params: TurnStartParams,
+         app_server_client_name: Option<String>,
+         app_server_client_version: Option<String>,
++        runtime_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
++        let _runtime_permit = match runtime_permit {
++            Some(permit) => permit,
++            None => self.thread_list_state_permit.clone().acquire_owned().await
++                .map_err(|error| internal_error(format!("runtime gate closed: {error}")))?,
++        };
+         validate_user_input_image_urls(&params.input)?;
+         self.turn_start_inner(
+             request_id,
+@@ -196,7 +202,13 @@ impl TurnRequestProcessor {
+         &self,
+         request_id: &ConnectionRequestId,
+         params: ThreadSettingsUpdateParams,
++        runtime_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
++        let _runtime_permit = match runtime_permit {
++            Some(permit) => permit,
++            None => self.thread_list_state_permit.clone().acquire_owned().await
++                .map_err(|error| internal_error(format!("runtime gate closed: {error}")))?,
++        };
+         self.thread_settings_update_inner(request_id, params)
+             .await
+             .map(|response| Some(response.into()))
+@@ -518,6 +530,7 @@ impl TurnRequestProcessor {
          app_server_client_name: Option<String>,
          app_server_client_version: Option<String>,
      ) -> Result<TurnStartResponse, JSONRPCErrorError> {
 +        // Serialize submission against an idle provider runtime replacement.
-+        let _runtime_permit = self.thread_list_state_permit.acquire().await
-+            .map_err(|error| internal_error(format!("runtime gate closed: {error}")))?;
          let (thread_id, thread) =
              self.load_thread(&params.thread_id)
                  .await
-@@ -908,6 +911,8 @@ impl TurnRequestProcessor {
-         request_id: &ConnectionRequestId,
-         params: ThreadSettingsUpdateParams,
-     ) -> Result<ThreadSettingsUpdateResponse, JSONRPCErrorError> {
-+        let _runtime_permit = self.thread_list_state_permit.acquire().await
-+            .map_err(|error| internal_error(format!("runtime gate closed: {error}")))?;
-         let (_, thread) = self.load_thread(&params.thread_id).await?;
-         self.ensure_direct_input_allowed(request_id, thread.as_ref())
-             .await?;
 diff --git a/codex-rs/app-server/src/turn_cost_worker_tests.rs b/codex-rs/app-server/src/turn_cost_worker_tests.rs
 index c1b6269..21a5b9a 100644
 --- a/codex-rs/app-server/src/turn_cost_worker_tests.rs
@@ -454,11 +479,12 @@ index c1b6269..21a5b9a 100644
          requires_openai_auth: true,
 diff --git a/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs b/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs
 new file mode 100644
-index 0000000..68d2dd0
+index 0000000..79fb5d3
 --- /dev/null
 +++ b/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,283 @@
 +use super::*;
++use pretty_assertions::assert_eq;
 +use codex_app_server_protocol::ModelListResponse;
 +use codex_app_server_protocol::ThreadCompactStartParams;
 +use codex_app_server_protocol::ThreadCompactStartResponse;
@@ -613,7 +639,10 @@ index 0000000..68d2dd0
 +        for request in requests {
 +            let body: Value = request.body_json()?;
 +            assert_eq!(body["model"], "mock-model");
-+            assert_eq!(body["client_metadata"]["thread_id"], thread.id);
++            let metadata: Value = serde_json::from_str(
++                body["client_metadata"]["x-codex-turn-metadata"].as_str().expect("turn metadata"),
++            )?;
++            assert_eq!(metadata["thread_id"], thread.id);
 +            assert_eq!(request.headers.get("authorization").unwrap().to_str()?, format!("Bearer fixture-{provider}"));
 +        }
 +    }
@@ -691,6 +720,50 @@ index 0000000..68d2dd0
 +    assert_eq!(read.thread.id, thread.id);
 +    assert_eq!(read.thread.model_provider, "xingchi");
 +    assert!(read.thread.turns.len() >= 105);
++    Ok(())
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn provider_selection_rejects_active_turn_without_losing_work() -> Result<()> {
++    let original = responses::start_mock_server().await;
++    let alternate = fixture_server("omniai").await;
++    Mock::given(method("POST")).and(path("/v1/responses"))
++        .respond_with(ResponseTemplate::new(200)
++            .insert_header("content-type", "text/event-stream")
++            .set_body_string(responses::sse(vec![
++                responses::ev_assistant_message("reply", "KEEP_SENTINEL completed original work"),
++                responses::ev_completed("ok"),
++            ]))
++            .set_delay(Duration::from_secs(2)))
++        .mount(&original).await;
++    let codex_home = TempDir::new()?;
++    MockResponsesConfig::new(&original.uri()).with_model_provider("xingchi")
++        .with_provider_name("xingchi")
++        .with_provider_config("picker_models = ['mock-model']")
++        .with_extra_config(&format!("[model_providers.omniai]\nname = 'omniai'\nbase_url = '{}/v1'\nwire_api = 'responses'\npicker_models = ['mock-model']", alternate.uri()))
++        .write(codex_home.path())?;
++    write_models_cache(codex_home.path())?;
++    let mut mcp = TestAppServer::builder().with_codex_home(codex_home.path())
++        .build_initialized_with_timeout(WAIT).await?;
++    let thread = start_thread(&mut mcp).await?.thread;
++    start_text_turn(&mut mcp, thread.id.clone()).await?;
++    let id = mcp.send_thread_settings_update_request(ThreadSettingsUpdateParams {
++        thread_id: thread.id.clone(), model: Some("codex-provider:omniai:mock-model".into()),
++        ..Default::default()
++    }).await?;
++    let error = timeout(WAIT, mcp.read_stream_until_error_message(
++        codex_app_server_protocol::RequestId::Integer(id),
++    )).await??;
++    assert!(error.error.message.contains("wait for the active turn"));
++    completed(&mut mcp).await?;
++    assert!(alternate.received_requests().await.unwrap().is_empty());
++    let id = mcp.send_thread_read_request(ThreadReadParams {
++        thread_id: thread.id.clone(), include_turns: true,
++    }).await?;
++    let read: ThreadReadResponse = timeout(WAIT, mcp.read_response(id)).await??;
++    assert_eq!(read.thread.id, thread.id);
++    assert_eq!(read.thread.model_provider, "xingchi");
++    assert!(serde_json::to_string(&read)?.contains("completed original work"));
 +    Ok(())
 +}
 diff --git a/codex-rs/app-server/tests/suite/v2/thread_settings_update.rs b/codex-rs/app-server/tests/suite/v2/thread_settings_update.rs
@@ -1473,11 +1546,12 @@ index d9741d0..42d895d 100644
          // Environment variable that should exist in the test environment.
 diff --git a/codex-rs/core/tests/suite/turn_guard_integration.rs b/codex-rs/core/tests/suite/turn_guard_integration.rs
 new file mode 100644
-index 0000000..8d39bff
+index 0000000..91c009a
 --- /dev/null
 +++ b/codex-rs/core/tests/suite/turn_guard_integration.rs
-@@ -0,0 +1,287 @@
+@@ -0,0 +1,294 @@
 +use super::*;
++use pretty_assertions::assert_eq;
 +use std::sync::Mutex;
 +use wiremock::Mock;
 +use wiremock::Request;
@@ -1530,6 +1604,12 @@ index 0000000..8d39bff
 +                        ev_completed("compact-ok"),
 +                    ]));
 +            }
++            if self.reject_compact {
++                state.rejected += 1;
++                return ResponseTemplate::new(400).set_body_json(json!({"error": {
++                    "code": "session_turn_limit_exceeded", "message": "fixture rejects compaction",
++                }}));
++            }
 +            state.inline_compacts += 1;
 +            return ResponseTemplate::new(200).insert_header("content-type", "text/event-stream")
 +                .set_body_string(sse(vec![
@@ -1537,7 +1617,7 @@ index 0000000..8d39bff
 +                    ev_completed("inline-ok"),
 +                ]));
 +        }
-+        if state.count >= self.limit || compact && self.reject_compact {
++        if state.count >= self.limit {
 +            state.rejected += 1;
 +            let message = format!("This conversation has reached {} model turns. Run /compact to continue with a summarized context, or /new to start a new session.", self.limit);
 +            if self.http_error {
