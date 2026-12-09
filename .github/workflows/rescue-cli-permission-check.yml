@@ -1,0 +1,32 @@
+name: Rescue CLI permission check
+on:
+  push:
+    branches: ['rescue/gh-capability-check-20261209']
+    paths: ['.github/workflows/rescue-cli-permission-check.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'tareqhindia/codex' && github.event.repository.private == false
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - name: Verify hosted Windows resources without building or downloading source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REPOSITORY -ne 'tareqhindia/codex') { throw 'Unexpected repository' }
+          $os = Get-CimInstance Win32_OperatingSystem
+          [ordered]@{
+            marker = 'RESCUE_GH_CAPABILITY_OK'
+            repository = $env:GITHUB_REPOSITORY
+            runner = $env:RUNNER_NAME
+            runnerOs = $env:RUNNER_OS
+            attempt = $env:GITHUB_RUN_ATTEMPT
+            freeRamBytes = [int64]$os.FreePhysicalMemory * 1024
+            volumes = @(Get-PSDrive -PSProvider FileSystem | Select-Object Name,Free,Used)
+            localBuild = $false
+            codexBuild = $false
+            personalDataUploaded = $false
+          } | ConvertTo-Json -Depth 4
