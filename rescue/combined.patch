@@ -1942,6 +1942,23 @@ index 09ae3e2..837fe5c 100644
  // --- Test helpers -----------------------------------------------------------
  
  pub(super) const FIRST_REPLY: &str = "FIRST_REPLY";
+diff --git a/codex-rs/core/tests/suite/snapshots/all__suite__compact_remote__remote_pre_turn_compaction_strips_incoming_model_switch_shapes.snap b/codex-rs/core/tests/suite/snapshots/all__suite__compact_remote__remote_pre_turn_compaction_strips_incoming_model_switch_shapes.snap
+index 72fcffe..7772cb1 100644
+--- a/codex-rs/core/tests/suite/snapshots/all__suite__compact_remote__remote_pre_turn_compaction_strips_incoming_model_switch_shapes.snap
++++ b/codex-rs/core/tests/suite/snapshots/all__suite__compact_remote__remote_pre_turn_compaction_strips_incoming_model_switch_shapes.snap
+@@ -17,9 +17,8 @@ Scenario: Remote pre-turn compaction during model switch currently excludes inco
+ 
+ ## Remote Post-Compaction History Layout
+ 00:message/user:BEFORE_SWITCH_USER
+-01:compaction:encrypted=true
+-02:message/developer[2]:
++01:message/developer[2]:
+     [01] <model_switch>\nThe user was previously using a different model....
+     [02] <PERMISSIONS_INSTRUCTIONS>
+-03:message/user:<ENVIRONMENT_CONTEXT:cwd=<CWD>>
+-04:message/user:AFTER_SWITCH_USER
++02:message/user:<ENVIRONMENT_CONTEXT:cwd=<CWD>>
++03:message/user:AFTER_SWITCH_USER
 diff --git a/codex-rs/core/tests/suite/stream_error_allows_next_turn.rs b/codex-rs/core/tests/suite/stream_error_allows_next_turn.rs
 index 32ebbf2..8ce1ff2 100644
 --- a/codex-rs/core/tests/suite/stream_error_allows_next_turn.rs
