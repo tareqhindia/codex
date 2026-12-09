@@ -126,10 +126,10 @@ index 0b2178e..42b7fed 100644
          if total == 0 {
 diff --git a/codex-rs/app-server/src/request_processors/provider_selection.rs b/codex-rs/app-server/src/request_processors/provider_selection.rs
 new file mode 100644
-index 0000000..3a49992
+index 0000000..ddb1aed
 --- /dev/null
 +++ b/codex-rs/app-server/src/request_processors/provider_selection.rs
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,90 @@
 +//! Provider-qualified model IDs using the existing Desktop model/settings RPCs.
 +//! These IDs are selectors only and must never be sent upstream as model names.
 +use super::*;
@@ -175,18 +175,34 @@ index 0000000..3a49992
 +        let Some(provider) = config.model_providers.get(provider_id) else { continue };
 +        // The original active provider's native catalog supplies a return path.
 +        // Other providers require explicit verified model IDs, never guesses.
-+        let model_ids = if provider_id == config.model_provider_id {
-+            native.iter().map(|model| model.model.clone()).collect::<Vec<_>>()
-+        } else {
-+            provider.picker_models.clone()
-+        };
++        let mut model_ids = provider.picker_models.clone();
++        if provider_id == config.model_provider_id {
++            model_ids.extend(native.iter().map(|model| model.model.clone()));
++        }
++        model_ids.sort();
++        model_ids.dedup();
 +        for model_id in model_ids {
-+            let Some(mut model) = native.iter().find(|model| model.model == model_id).cloned()
-+                else { continue };
++            let known = native.iter().find(|model| model.model == model_id);
++            let mut model = known.cloned().unwrap_or_else(|| Model {
++                id: model_id.clone(), model: model_id.clone(),
++                upgrade: None, upgrade_info: None, availability_nux: None,
++                display_name: model_id.clone(), description: String::new(),
++                model_specialty: None, hidden: false,
++                supported_reasoning_efforts: Vec::new(),
++                default_reasoning_effort: codex_protocol::openai_models::ReasoningEffort::None,
++                input_modalities: vec![codex_protocol::openai_models::InputModality::Text],
++                supports_personality: false, multi_agent_version: None,
++                additional_speed_tiers: Vec::new(), service_tiers: Vec::new(),
++                default_service_tier: None, is_default: false,
++            });
 +            model.id = format!("{PREFIX}{provider_id}:{model_id}");
 +            model.model = model.id.clone();
 +            model.display_name = format!("{} / {model_id}", provider.name);
-+            model.description = format!("Direct connection to {}", provider.name);
++            model.description = if known.is_some() {
++                format!("Direct connection to {}", provider.name)
++            } else {
++                format!("Direct connection to {}; model capabilities are not in the catalog", provider.name)
++            };
 +            model.is_default = false;
 +            model.hidden = false;
 +            model.upgrade = None;
@@ -438,10 +454,10 @@ index c1b6269..21a5b9a 100644
          requires_openai_auth: true,
 diff --git a/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs b/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs
 new file mode 100644
-index 0000000..e1a9dae
+index 0000000..68d2dd0
 --- /dev/null
 +++ b/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,235 @@
 +use super::*;
 +use codex_app_server_protocol::ModelListResponse;
 +use codex_app_server_protocol::ThreadCompactStartParams;
@@ -494,15 +510,20 @@ index 0000000..e1a9dae
 +    server
 +}
 +
++async fn completed(mcp: &mut TestAppServer) -> Result<()> {
++    let notification = timeout(WAIT, mcp.read_stream_until_notification_message("turn/completed")).await??;
++    let params = serde_json::to_value(notification)?;
++    assert_eq!(params.pointer("/params/turn/status").and_then(Value::as_str), Some("completed"), "turn failed: {params}");
++    assert_eq!(params.pointer("/params/turn/error"), Some(&Value::Null), "turn failed: {params}");
++    Ok(())
++}
++
 +async fn compact(mcp: &mut TestAppServer, thread_id: &str) -> Result<()> {
 +    let id = mcp.send_thread_compact_start_request(ThreadCompactStartParams {
 +        thread_id: thread_id.to_owned(),
 +    }).await?;
 +    let _: ThreadCompactStartResponse = timeout(WAIT, mcp.read_response(id)).await??;
-+    let notification = timeout(WAIT, mcp.read_stream_until_notification_message("turn/completed")).await??;
-+    let params = serde_json::to_value(notification)?;
-+    assert_eq!(params.pointer("/params/turn/error"), Some(&Value::Null), "compact failed: {params}");
-+    Ok(())
++    completed(mcp).await
 +}
 +
 +#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -522,7 +543,7 @@ index 0000000..e1a9dae
 +        .with_model_provider("xingchi")
 +        .with_provider_name("xingchi")
 +        .with_root_config("compact_prompt = 'compact'\nmodel_auto_compact_token_limit = 10000000")
-+        .with_provider_config("picker_models = ['mock-model']\nexperimental_bearer_token = 'fixture-xingchi'")
++        .with_provider_config("picker_models = ['mock-model', 'fixture-new-model']\nexperimental_bearer_token = 'fixture-xingchi'")
 +        .with_extra_config(&extra).write(codex_home.path())?;
 +    write_models_cache(codex_home.path())?;
 +    let config_before = std::fs::read(codex_home.path().join("config.toml"))?;
@@ -530,9 +551,14 @@ index 0000000..e1a9dae
 +        .build_initialized_with_timeout(WAIT).await?;
 +    let thread = start_thread(&mut mcp).await?.thread;
 +    start_text_turn(&mut mcp, thread.id.clone()).await?;
-+    timeout(WAIT, mcp.read_stream_until_notification_message("turn/completed")).await??;
++    completed(&mut mcp).await?;
 +    let list_id = mcp.send_raw_request("model/list", Some(json!({"includeHidden": true}))).await?;
 +    let models: ModelListResponse = timeout(WAIT, mcp.read_response(list_id)).await??;
++    let uncatalogued = models.data.iter().find(|model|
++        model.model == "codex-provider:xingchi:fixture-new-model").expect("explicit model entry");
++    assert!(uncatalogued.supported_reasoning_efforts.is_empty());
++    assert_eq!(uncatalogued.input_modalities,
++        vec![codex_protocol::openai_models::InputModality::Text]);
 +    for provider in ["omniai", "agentrouter"] {
 +        assert!(models.data.iter().any(|model| model.model == format!("codex-provider:{provider}:mock-model")));
 +    }
@@ -548,7 +574,7 @@ index 0000000..e1a9dae
 +            // provider, before any regular turn establishes portability debt.
 +            compact(&mut mcp, &thread.id).await?;
 +            start_text_turn(&mut mcp, thread.id.clone()).await?;
-+            timeout(WAIT, mcp.read_stream_until_notification_message("turn/completed")).await??;
++            completed(&mut mcp).await?;
 +            let id = mcp.send_thread_read_request(ThreadReadParams {
 +                thread_id: thread.id.clone(), include_turns: true,
 +            }).await?;
@@ -567,7 +593,7 @@ index 0000000..e1a9dae
 +    }).await?;
 +    let _: ThreadSettingsUpdateResponse = timeout(WAIT, mcp.read_response(id)).await??;
 +    start_text_turn(&mut mcp, thread.id.clone()).await?;
-+    timeout(WAIT, mcp.read_stream_until_notification_message("turn/completed")).await??;
++    completed(&mut mcp).await?;
 +    assert!(mcp.shutdown_gracefully().await?.success());
 +    drop(mcp);
 +    let mut restarted = TestAppServer::builder().with_codex_home(codex_home.path())
@@ -579,7 +605,7 @@ index 0000000..e1a9dae
 +    assert_eq!(resumed.thread.id, thread.id);
 +    assert_eq!(resumed.thread.model_provider, "agentrouter");
 +    start_text_turn(&mut restarted, thread.id.clone()).await?;
-+    timeout(WAIT, restarted.read_stream_until_notification_message("turn/completed")).await??;
++    completed(&mut restarted).await?;
 +    for (provider, server) in [("xingchi", &xingchi), ("omniai", &omniai), ("agentrouter", &agentrouter)] {
 +        let requests = server.received_requests().await.unwrap();
 +        let requests = requests.iter().filter(|request| request.url.path() == "/v1/responses").collect::<Vec<_>>();
@@ -642,10 +668,12 @@ index 0000000..e1a9dae
 +    let thread = start_thread(&mut mcp).await?.thread;
 +    for _ in 0..105 {
 +        start_text_turn(&mut mcp, thread.id.clone()).await?;
-+        timeout(WAIT, mcp.read_stream_until_notification_message("turn/completed")).await??;
++        completed(&mut mcp).await?;
 +    }
 +    start_text_turn(&mut mcp, thread.id.clone()).await?;
-+    timeout(WAIT, mcp.read_stream_until_notification_message("turn/completed")).await??;
++    let failed = timeout(WAIT, mcp.read_stream_until_notification_message("turn/completed")).await??;
++    let failed = serde_json::to_value(failed)?;
++    assert_eq!(failed.pointer("/params/turn/status").and_then(Value::as_str), Some("failed"));
 +    assert!(!state.lock().unwrap().1);
 +    for provider in ["omniai", "xingchi"] {
 +        let id = mcp.send_thread_settings_update_request(ThreadSettingsUpdateParams {
@@ -655,7 +683,7 @@ index 0000000..e1a9dae
 +        let _: ThreadSettingsUpdateResponse = timeout(WAIT, mcp.read_response(id)).await??;
 +        if provider == "omniai" { compact(&mut mcp, &thread.id).await?; }
 +        start_text_turn(&mut mcp, thread.id.clone()).await?;
-+        timeout(WAIT, mcp.read_stream_until_notification_message("turn/completed")).await??;
++        completed(&mut mcp).await?;
 +    }
 +    assert!(state.lock().unwrap().1);
 +    let id = mcp.send_thread_read_request(ThreadReadParams {thread_id: thread.id.clone(), include_turns: true}).await?;
@@ -678,6 +706,29 @@ index dee123f..f33681c 100644
  
  const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
  
+diff --git a/codex-rs/codex-api/src/error.rs b/codex-rs/codex-api/src/error.rs
+index d1d83cf..e184eaf 100644
+--- a/codex-rs/codex-api/src/error.rs
++++ b/codex-rs/codex-api/src/error.rs
+@@ -49,3 +49,18 @@ impl From<RateLimitError> for ApiError {
+         Self::RateLimit(err.to_string())
+     }
+ }
++
++impl ApiError {
++    /// Restore the unwrapped error text for clients that do not opt into
++    /// provider-specific session-limit recovery; retain the retry delay.
++    pub fn with_original_session_limit_message(self) -> Self {
++        if let Self::Retryable { message, delay } = self {
++            let original = serde_json::from_str::<serde_json::Value>(&message).ok()
++                .filter(|body| body.pointer("/error/code").and_then(serde_json::Value::as_str)
++                    == Some("session_turn_limit_exceeded"))
++                .map(|body| body.pointer("/error/message").and_then(serde_json::Value::as_str)
++                    .unwrap_or_default().to_owned());
++            Self::Retryable { message: original.unwrap_or(message), delay }
++        } else { self }
++    }
++}
 diff --git a/codex-rs/codex-api/src/sse/responses.rs b/codex-rs/codex-api/src/sse/responses.rs
 index abef246..925cd43 100644
 --- a/codex-rs/codex-api/src/sse/responses.rs
@@ -1422,10 +1473,10 @@ index d9741d0..42d895d 100644
          // Environment variable that should exist in the test environment.
 diff --git a/codex-rs/core/tests/suite/turn_guard_integration.rs b/codex-rs/core/tests/suite/turn_guard_integration.rs
 new file mode 100644
-index 0000000..636b5e1
+index 0000000..8d39bff
 --- /dev/null
 +++ b/codex-rs/core/tests/suite/turn_guard_integration.rs
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,287 @@
 +use super::*;
 +use std::sync::Mutex;
 +use wiremock::Mock;
@@ -1648,6 +1699,71 @@ index 0000000..636b5e1
 +    assert!(state.inline_compacts > 1);
 +    assert!(state.resets > 1);
 +}
++
++#[derive(Clone)]
++struct ToolRecovery(Arc<Mutex<u64>>);
++
++impl Respond for ToolRecovery {
++    fn respond(&self, request: &Request) -> ResponseTemplate {
++        let body: Value = request.body_json().unwrap();
++        let mut step = self.0.lock().unwrap();
++        let response = match *step {
++            0 => ResponseTemplate::new(200).insert_header("content-type", "text/event-stream")
++                .set_body_string(sse(vec![
++                    ev_exec_command_call("once", "echo TOOL_RECEIPT_ONCE"), ev_completed("tool"),
++                ])),
++            1 => {
++                assert!(body["input"].to_string().contains("TOOL_RECEIPT_ONCE"));
++                ResponseTemplate::new(400).set_body_json(json!({"error": {
++                    "code": "session_turn_limit_exceeded", "message": "compact required",
++                }}))
++            }
++            2 => {
++                assert!(body["input"].to_string().contains("TOOL_RECEIPT_ONCE"));
++                ResponseTemplate::new(200).insert_header("content-type", "text/event-stream")
++                    .set_body_string(sse(vec![
++                        ev_assistant_message("summary", "TOOL_RECEIPT_ONCE completed; do not execute again"),
++                        ev_completed("compacted"),
++                    ]))
++            }
++            3 => {
++                assert!(body["input"].to_string().contains("TOOL_RECEIPT_ONCE"));
++                ResponseTemplate::new(200).insert_header("content-type", "text/event-stream")
++                    .set_body_string(sse(vec![ev_assistant_message("final", "done"), ev_completed("done")]))
++            }
++            _ => panic!("unexpected request after recovery"),
++        };
++        *step += 1;
++        response
++    }
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn turn_guard_recovery_does_not_execute_completed_tool_twice() {
++    let server = start_mock_server().await;
++    let steps = Arc::new(Mutex::new(0));
++    Mock::given(method("POST")).and(path("/v1/responses"))
++        .respond_with(ToolRecovery(Arc::clone(&steps))).mount(&server).await;
++    let provider = non_openai_model_provider(&server);
++    let test = test_codex().with_config(move |config| {
++        config.model_provider = provider;
++        config.model_provider_id = "agentrouter".into();
++        config.model_auto_compact_token_limit = Some(10_000_000);
++    }).build_with_auto_env(&server).await.unwrap();
++    test.codex.start_or_steer_turn(disabled_permission_user_turn(
++        "run the requested tool once", test.config.cwd.as_path().to_path_buf(),
++        test.session_configured.model.clone(),
++    )).await.unwrap();
++    let mut executions = 0;
++    loop {
++        let event = test.codex.next_event().await.unwrap();
++        assert!(!matches!(event.msg, EventMsg::Error(_)), "{event:?}");
++        if matches!(event.msg, EventMsg::ExecCommandEnd(_)) { executions += 1; }
++        if matches!(event.msg, EventMsg::TurnComplete(_)) { break; }
++    }
++    assert_eq!(executions, 1);
++    assert_eq!(*steps.lock().unwrap(), 4);
++}
 diff --git a/codex-rs/login/src/auth_env_telemetry.rs b/codex-rs/login/src/auth_env_telemetry.rs
 index 86cbbfd..1d681c8 100644
 --- a/codex-rs/login/src/auth_env_telemetry.rs
@@ -1766,30 +1882,20 @@ index d08af0f..63dbcfa 100644
              aws: Some(ModelProviderAwsAuthInfo {
                  profile: Some("codex-bedrock".to_string()),
 diff --git a/codex-rs/model-provider/src/provider.rs b/codex-rs/model-provider/src/provider.rs
-index 027850b..8915ee4 100644
+index 027850b..7d17280 100644
 --- a/codex-rs/model-provider/src/provider.rs
 +++ b/codex-rs/model-provider/src/provider.rs
-@@ -219,6 +219,19 @@ pub trait ModelProvider: fmt::Debug + Send + Sync {
+@@ -219,6 +219,9 @@ pub trait ModelProvider: fmt::Debug + Send + Sync {
  
      /// Maps an API client error into the provider's user-facing error representation.
      fn map_api_error(&self, error: ApiError) -> CodexErr {
-+        let error = if let ApiError::Retryable { message, delay } = error {
-+            // The official provider keeps its original error text and Retry
-+            // semantics; compatibility metadata is consumed only by opt-in
-+            // providers in core.
-+            let original = self.info().is_openai().then(|| {
-+                serde_json::from_str::<serde_json::Value>(&message).ok()
-+                    .filter(|body| body.pointer("/error/code").and_then(serde_json::Value::as_str)
-+                        == Some("session_turn_limit_exceeded"))
-+                    .map(|body| body.pointer("/error/message").and_then(serde_json::Value::as_str)
-+                        .unwrap_or_default().to_owned())
-+            }).flatten();
-+            ApiError::Retryable { message: original.unwrap_or(message), delay }
++        let error = if self.info().is_openai() {
++            error.with_original_session_limit_message()
 +        } else { error };
          codex_api::map_api_error(error)
      }
  
-@@ -568,6 +581,8 @@ mod tests {
+@@ -568,6 +571,8 @@ mod tests {
  
      fn provider_for(base_url: String) -> ModelProviderInfo {
          ModelProviderInfo {
@@ -1798,7 +1904,7 @@ index 027850b..8915ee4 100644
              name: "mock".into(),
              base_url: Some(base_url),
              env_key: None,
-@@ -664,6 +679,8 @@ mod tests {
+@@ -664,6 +669,8 @@ mod tests {
              ),
              (
                  ModelProviderInfo {
@@ -1807,7 +1913,7 @@ index 027850b..8915ee4 100644
                      name: "Azure".to_string(),
                      base_url: Some("https://example.com/openai".to_string()),
                      ..ModelProviderInfo::default()
-@@ -672,6 +689,8 @@ mod tests {
+@@ -672,6 +679,8 @@ mod tests {
              ),
              (
                  ModelProviderInfo {
@@ -1816,7 +1922,7 @@ index 027850b..8915ee4 100644
                      name: "Custom".to_string(),
                      base_url: Some("https://example.openai.azure.com/openai/v1".to_string()),
                      ..ModelProviderInfo::default()
-@@ -1003,6 +1022,8 @@ mod tests {
+@@ -1003,6 +1012,8 @@ mod tests {
      fn custom_non_openai_provider_returns_no_account_state() {
          let provider = create_model_provider(
              ModelProviderInfo {
@@ -1825,6 +1931,40 @@ index 027850b..8915ee4 100644
                  name: "Custom".to_string(),
                  base_url: Some("http://localhost:1234/v1".to_string()),
                  wire_api: WireApi::Responses,
+@@ -1211,3 +1222,7 @@ mod tests {
+         );
+     }
+ }
++
++#[cfg(test)]
++#[path = "provider_compat_tests.rs"]
++mod provider_compat_tests;
+diff --git a/codex-rs/model-provider/src/provider_compat_tests.rs b/codex-rs/model-provider/src/provider_compat_tests.rs
+new file mode 100644
+index 0000000..d83f162
+--- /dev/null
++++ b/codex-rs/model-provider/src/provider_compat_tests.rs
+@@ -0,0 +1,20 @@
++use super::*;
++use codex_protocol::error::CodexErrorDetails;
++
++#[test]
++fn turn_guard_official_provider_keeps_original_stream_error_text() {
++    let provider = create_model_provider(
++        ModelProviderInfo::create_openai_provider(/*base_url*/ None), /*auth_manager*/ None,
++    );
++    let error = provider.map_api_error(ApiError::Retryable {
++        message: serde_json::json!({"error": {
++            "code": "session_turn_limit_exceeded", "message": "original message",
++        }}).to_string(),
++        delay: None,
++    });
++    assert!(matches!(error.details(), CodexErrorDetails::Stream(message) if message == "original message"));
++    let ordinary = provider.map_api_error(ApiError::Retryable {
++        message: "ordinary reconnect".into(), delay: None,
++    });
++    assert!(matches!(ordinary.details(), CodexErrorDetails::Stream(message) if message == "ordinary reconnect"));
++}
 diff --git a/codex-rs/tui/src/app/tests/recap_generation_tests.rs b/codex-rs/tui/src/app/tests/recap_generation_tests.rs
 index ff3992f..58cef7e 100644
 --- a/codex-rs/tui/src/app/tests/recap_generation_tests.rs

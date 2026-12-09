@@ -156,7 +156,7 @@ jobs:
 
       - name: Scoped lint fixes before testing and building
         run: |
-          just fix -p codex-core -p codex-app-server -p codex-model-provider -p codex-model-provider-info -p codex-api *>&1 | Tee-Object rescue-evidence/clippy-fix.log
+          just fix --allow-staged -p codex-core -p codex-app-server -p codex-model-provider -p codex-model-provider-info -p codex-api *>&1 | Tee-Object rescue-evidence/clippy-fix.log
           if ($LASTEXITCODE -ne 0) { throw 'Scoped lint fixes failed' }
 
       - name: Combined fix tests - synthetic requests only
@@ -187,6 +187,15 @@ jobs:
           Get-FileHash rescue-evidence/cloud-final.patch -Algorithm SHA256 | Select-Object Hash | ConvertTo-Json | Set-Content rescue-evidence/source-hash.json -Encoding utf8
           Get-FileHash -Algorithm SHA256 -Path "$env:CARGO_TARGET_DIR/x86_64-pc-windows-msvc/debug/*.exe" | Select-Object Path,Hash | ConvertTo-Json | Set-Content rescue-evidence/binaries.json -Encoding utf8
           'CLOUD_GATE=passed_synthetic_only' >> $env:GITHUB_ENV
+
+      - name: Preserve final source and resources even after compilation fails
+        if: always()
+        run: |
+          if (Test-Path rescue-evidence) {
+            git diff HEAD --binary --output=rescue-evidence/cloud-final.patch
+            git status --short | Set-Content rescue-evidence/source-status.txt -Encoding utf8
+            Get-FileHash rescue-evidence/cloud-final.patch -Algorithm SHA256 | Select-Object Hash | ConvertTo-Json | Set-Content rescue-evidence/source-hash.json -Encoding utf8
+          }
 
       - name: Save compiled dependencies even after a failed test
         if: always() && steps.rescue-cache.outcome == 'success'
