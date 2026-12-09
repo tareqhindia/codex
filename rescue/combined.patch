@@ -633,7 +633,7 @@ index c1b6269..21a5b9a 100644
          requires_openai_auth: true,
 diff --git a/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs b/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs
 new file mode 100644
-index 0000000..281ea1b
+index 0000000..1797c92
 --- /dev/null
 +++ b/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs
 @@ -0,0 +1,417 @@
@@ -660,8 +660,8 @@ index 0000000..281ea1b
 +
 +impl Respond for PortableProvider {
 +    fn respond(&self, request: &Request) -> ResponseTemplate {
-+        let body: Value = request.body_json().unwrap();
-+        for item in body["input"].as_array().unwrap() {
++        let body: Value = request.body_json().expect("Responses JSON");
++        for item in body["input"].as_array().expect("Responses input array") {
 +            if let Some(encrypted) = item["encrypted_content"].as_str()
 +                && encrypted != format!("opaque-{}", self.0) {
 +                    return ResponseTemplate::new(400).set_body_json(json!({"error": {
@@ -887,8 +887,8 @@ index 0000000..281ea1b
 +
 +impl Respond for Stuck105 {
 +    fn respond(&self, request: &Request) -> ResponseTemplate {
-+        let body: Value = request.body_json().unwrap();
-+        let mut state = self.0.lock().unwrap();
++        let body: Value = request.body_json().expect("Responses JSON");
++        let mut state = self.0.lock().expect("stuck provider state lock");
 +        // Only a summary from the alternate provider releases the simulated
 +        // stuck history. A compact on the original provider is rejected.
 +        if body["input"].to_string().contains("KEEP_SENTINEL omniai") {
