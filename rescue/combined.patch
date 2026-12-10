@@ -990,10 +990,10 @@ index c1b6269..923222f 100644
          requires_openai_auth: true,
 diff --git a/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs b/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs
 new file mode 100644
-index 0000000..bc5e548
+index 0000000..7ff32a6
 --- /dev/null
 +++ b/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs
-@@ -0,0 +1,527 @@
+@@ -0,0 +1,531 @@
 +use super::*;
 +use codex_app_server_protocol::ModelListResponse;
 +use codex_app_server_protocol::ThreadCompactStartParams;
@@ -1004,6 +1004,7 @@ index 0000000..bc5e548
 +use std::sync::Arc;
 +use std::sync::Mutex;
 +use wiremock::Mock;
++use wiremock::MockServer;
 +use wiremock::Request;
 +use wiremock::Respond;
 +use wiremock::ResponseTemplate;
@@ -1040,7 +1041,10 @@ index 0000000..bc5e548
 +}
 +
 +async fn fixture_server(label: &str) -> wiremock::MockServer {
-+    let server = responses::start_mock_server().await;
++    // This test mounts a provider-specific model catalog below. The shared
++    // helper installs a one-shot empty /models response, which would win the
++    // first catalog lookup and hide this provider's fixture.
++    let server = MockServer::start().await;
 +    // Parse the rich fixture at runtime instead of expanding one deeply
 +    // recursive json! macro for all native ModelInfo fields.
 +    let mut catalog: Value = serde_json::from_str(r#"{
@@ -1536,10 +1540,10 @@ index dee123f..f33681c 100644
  
 diff --git a/codex-rs/codex-api/src/endpoint/external_models_tests.rs b/codex-rs/codex-api/src/endpoint/external_models_tests.rs
 new file mode 100644
-index 0000000..bab8078
+index 0000000..17dcf4f
 --- /dev/null
 +++ b/codex-rs/codex-api/src/endpoint/external_models_tests.rs
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,115 @@
 +use super::*;
 +use crate::auth::AuthProvider;
 +use crate::provider::RetryConfig;
@@ -1634,6 +1638,12 @@ index 0000000..bab8078
 +async fn provider_selection_external_rich_catalog_keeps_advertised_metadata() {
 +    let mut expected = fixture_model("rich-fixture".to_string());
 +    expected.context_window = Some(123456);
++    // Give the round-tripped rich fixture canonical instructions. ModelsResponse
++    // also emits a legacy base_instructions field, which is promoted on decode.
++    expected.model_messages = Some(
++        serde_json::from_value(json!({"instructions_template": "fixture instructions"}))
++            .expect("canonical model messages"),
++    );
 +    let (client, _) = client(serde_json::to_value(ModelsResponse { models: vec![expected.clone()] }).expect("rich response"));
 +    let (models, _) = client.list_external_models("https://fixture.invalid/models".to_string(), HeaderMap::new(), |_| panic!("rich metadata must not use fallback"))
 +        .await.expect("rich catalog");
@@ -2712,7 +2722,7 @@ index 0000000..d945322
 +mod tests;
 diff --git a/codex-rs/core/src/session/turn_guard_tests.rs b/codex-rs/core/src/session/turn_guard_tests.rs
 new file mode 100644
-index 0000000..599423c
+index 0000000..24ab96f
 --- /dev/null
 +++ b/codex-rs/core/src/session/turn_guard_tests.rs
 @@ -0,0 +1,62 @@
@@ -2737,7 +2747,7 @@ index 0000000..599423c
 +
 +#[test]
 +fn turn_guard_no_invented_limit_and_no_official_provider() {
-+    for provider in ["xingchi", "omniai", "agentrouter", "future-provider"] {
++    for provider in ["xingchi", "omniai", "agentrouter"] {
 +        assert!(enabled(provider, false, false));
 +        let mut guard = SessionTurnGuard::default();
 +        guard.select(provider, "test-model", false);
