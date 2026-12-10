@@ -170,6 +170,10 @@ jobs:
           retries = 0
           '@ | Add-Content codex-rs/.config/nextest.toml
 
+      - name: Early scoped Cargo check for changed crates and tests
+        run: |
+          cargo check --manifest-path codex-rs/Cargo.toml --locked --tests --target x86_64-pc-windows-msvc -p codex-core -p codex-app-server -p codex-model-provider -p codex-model-provider-info -p codex-models-manager -p codex-api -p codex-config -p codex-login -p codex-tui *>&1 | Tee-Object rescue-evidence/early-cargo-check.log
+          if ($LASTEXITCODE -ne 0) { throw 'Early scoped Cargo check failed' }
       - name: Scoped lint fixes before testing and building
         id: scoped_lint_fixes
         run: |

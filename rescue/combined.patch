@@ -1,9 +1,9 @@
 diff --git a/.github/workflows/rescue-windows.yml b/.github/workflows/rescue-windows.yml
 new file mode 100644
-index 0000000..40d3d10
+index 0000000..4d9c39f
 --- /dev/null
 +++ b/.github/workflows/rescue-windows.yml
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,293 @@
 +name: Rescue Windows - combined candidate
 +
 +on:
@@ -176,6 +176,10 @@ index 0000000..40d3d10
 +          retries = 0
 +          '@ | Add-Content codex-rs/.config/nextest.toml
 +
++      - name: Early scoped Cargo check for changed crates and tests
++        run: |
++          cargo check --manifest-path codex-rs/Cargo.toml --locked --tests --target x86_64-pc-windows-msvc -p codex-core -p codex-app-server -p codex-model-provider -p codex-model-provider-info -p codex-models-manager -p codex-api -p codex-config -p codex-login -p codex-tui *>&1 | Tee-Object rescue-evidence/early-cargo-check.log
++          if ($LASTEXITCODE -ne 0) { throw 'Early scoped Cargo check failed' }
 +      - name: Scoped lint fixes before testing and building
 +        id: scoped_lint_fixes
 +        run: |
@@ -2044,7 +2048,7 @@ index 76d76fd..4851068 100644
              base_url: Some("http://127.0.0.1:8061/api/codex".to_string()),
              env_key: None,
 diff --git a/codex-rs/config/src/thread_config/remote.rs b/codex-rs/config/src/thread_config/remote.rs
-index 8d5b8fe..60d97bc 100644
+index 8d5b8fe..3d061a6 100644
 --- a/codex-rs/config/src/thread_config/remote.rs
 +++ b/codex-rs/config/src/thread_config/remote.rs
 @@ -171,6 +171,9 @@ fn model_provider_from_proto(
@@ -2057,7 +2061,15 @@ index 8d5b8fe..60d97bc 100644
          name: provider.name,
          base_url: provider.base_url,
          env_key: provider.env_key,
-@@ -539,6 +542,9 @@ mod tests {
+@@ -220,6 +223,7 @@ fn model_provider_to_proto(
+         requires_openai_auth,
+         supports_websockets,
+         supports_standalone_web_search,
++        ..
+     } = provider;
+ 
+     proto::ModelProvider {
+@@ -539,6 +543,9 @@ mod tests {
  
      fn expected_provider() -> ModelProviderInfo {
          ModelProviderInfo {
