@@ -131,12 +131,23 @@ jobs:
       - uses: facebook/install-dotslash@1e4e7b3e07eaca387acb98f1d4720e0bee8dbb6a # v2
       - uses: taiki-e/install-action@44c6d64aa62cd779e873306675c7a58e86d6d532 # v2.62.49
         with:
-          tool: just@1.51.0,cargo-nextest
+          tool: cargo-nextest@0.9.111
 
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
           version: 0.9.8
           enable-cache: false
+
+      - name: Install pinned just using Cargo on Windows
+        run: |
+          cargo install --locked --version 1.51.0 just *>&1 | Tee-Object rescue-evidence/just-install.log
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned just installation failed' }
+          just --version *>&1 | Tee-Object rescue-evidence/just-version.log
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned just is not runnable' }
+          cargo-nextest nextest --version *>&1 | Tee-Object rescue-evidence/nextest-version.log
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned cargo-nextest is not runnable' }
+          uv --version *>&1 | Tee-Object rescue-evidence/uv-version.log
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned uv is not runnable' }
 
       - uses: ./.github/actions/setup-rusty-v8
         with:
@@ -160,11 +171,13 @@ jobs:
           '@ | Add-Content codex-rs/.config/nextest.toml
 
       - name: Scoped lint fixes before testing and building
+        id: scoped_lint_fixes
         run: |
           just fix --allow-staged -p codex-core -p codex-app-server -p codex-model-provider -p codex-model-provider-info -p codex-models-manager -p codex-api *>&1 | Tee-Object rescue-evidence/clippy-fix.log
           if ($LASTEXITCODE -ne 0) { throw 'Scoped lint fixes failed' }
 
       - name: Combined fix tests - synthetic requests only
+        id: combined_fix_tests
         run: |
           just test -p codex-core -p codex-app-server -p codex-model-provider-info -p codex-model-provider -p codex-models-manager -p codex-api --test-threads 1 -E 'test(turn_guard_) | test(provider_selection_) | test(provider_context_percent_)' *>&1 | Tee-Object rescue-evidence/combined-tests.log
           if ($LASTEXITCODE -ne 0) { throw 'Combined fix tests failed' }
@@ -206,7 +219,7 @@ jobs:
           }
 
       - name: Save compiled dependencies even after a failed test
-        if: always() && steps.rescue-cache.outcome == 'success'
+        if: always() && steps.rescue-cache.outcome == 'success' && (steps.scoped_lint_fixes.outcome == 'success' || steps.combined_fix_tests.outcome != 'skipped')
         uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7
         with:
           path: |
