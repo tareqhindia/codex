@@ -1,9 +1,9 @@
 diff --git a/.github/workflows/rescue-windows.yml b/.github/workflows/rescue-windows.yml
 new file mode 100644
-index 0000000..f7ad93f
+index 0000000..40d3d10
 --- /dev/null
 +++ b/.github/workflows/rescue-windows.yml
-@@ -0,0 +1,258 @@
+@@ -0,0 +1,289 @@
 +name: Rescue Windows - combined candidate
 +
 +on:
@@ -179,7 +179,7 @@ index 0000000..f7ad93f
 +      - name: Scoped lint fixes before testing and building
 +        id: scoped_lint_fixes
 +        run: |
-+          just fix --allow-staged -p codex-core -p codex-app-server -p codex-model-provider -p codex-model-provider-info -p codex-models-manager -p codex-api *>&1 | Tee-Object rescue-evidence/clippy-fix.log
++          just fix --allow-staged -p codex-core -p codex-app-server -p codex-model-provider -p codex-model-provider-info -p codex-models-manager -p codex-api -p codex-config -p codex-login -p codex-tui *>&1 | Tee-Object rescue-evidence/clippy-fix.log
 +          if ($LASTEXITCODE -ne 0) { throw 'Scoped lint fixes failed' }
 +
 +      - name: Combined fix tests - synthetic requests only
@@ -195,7 +195,7 @@ index 0000000..f7ad93f
 +
 +      - name: Final scoped Clippy
 +        run: |
-+          just clippy -p codex-core -p codex-app-server -p codex-model-provider -p codex-model-provider-info -p codex-models-manager -p codex-api *>&1 | Tee-Object rescue-evidence/clippy.log
++          just clippy -p codex-core -p codex-app-server -p codex-model-provider -p codex-model-provider-info -p codex-models-manager -p codex-api -p codex-config -p codex-login -p codex-tui *>&1 | Tee-Object rescue-evidence/clippy.log
 +          if ($LASTEXITCODE -ne 0) { throw 'Scoped lint failed' }
 +
 +      - name: Build one Windows Release candidate using the same dependency cache
@@ -213,6 +213,35 @@ index 0000000..f7ad93f
 +          git status --short | Set-Content rescue-evidence/source-status.txt -Encoding utf8
 +          Get-FileHash rescue-evidence/cloud-final.patch -Algorithm SHA256 | Select-Object Hash | ConvertTo-Json | Set-Content rescue-evidence/source-hash.json -Encoding utf8
 +          Get-FileHash -Algorithm SHA256 -Path "$env:CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/*.exe" | Select-Object Path,Hash | ConvertTo-Json | Set-Content rescue-evidence/binaries.json -Encoding utf8
++          $releaseRoot = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/release'
++          $candidateBinaryNames = @(
++            'codex.exe',
++            'codex-app-server.exe',
++            'codex-code-mode-host.exe',
++            'codex-command-runner.exe',
++            'codex-windows-sandbox-setup.exe'
++          )
++          $candidateBinaries = foreach ($name in $candidateBinaryNames) {
++            $path = Join-Path $releaseRoot $name
++            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing candidate executable: $name" }
++            $file = Get-Item -LiteralPath $path
++            [ordered]@{
++              name = $name
++              sizeBytes = [int64]$file.Length
++              sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
++            }
++          }
++          $candidateManifest = [ordered]@{
++            schemaVersion = 1
++            baseCommit = (git rev-parse HEAD)
++            bundleCommit = $env:RESCUE_BUNDLE_COMMIT
++            inputPatchSha256 = $env:RESCUE_PATCH_SHA256
++            finalSourcePatchSha256 = (Get-FileHash rescue-evidence/cloud-final.patch -Algorithm SHA256).Hash.ToLowerInvariant()
++            binaries = @($candidateBinaries)
++          }
++          $manifestJson = $candidateManifest | ConvertTo-Json -Depth 5
++          $manifestJson | Set-Content rescue-evidence/candidate-manifest.json -Encoding utf8
++          $manifestJson | Set-Content (Join-Path $releaseRoot 'candidate-manifest.json') -Encoding utf8
 +          'CLOUD_GATE=passed_synthetic_only' >> $env:GITHUB_ENV
 +
 +      - name: Preserve final source and resources even after compilation fails
@@ -227,6 +256,7 @@ index 0000000..f7ad93f
 +      - name: Save compiled dependencies even after a failed test
 +        if: always() && steps.rescue-cache.outcome == 'success' && (steps.scoped_lint_fixes.outcome == 'success' || steps.combined_fix_tests.outcome != 'skipped')
 +        uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7
++        continue-on-error: true
 +        with:
 +          path: |
 +            ${{ env.CARGO_TARGET_DIR }}
@@ -260,6 +290,7 @@ index 0000000..f7ad93f
 +            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/codex-code-mode-host.exe
 +            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/codex-command-runner.exe
 +            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/codex-windows-sandbox-setup.exe
++            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/candidate-manifest.json
 +          retention-days: 7
 +          if-no-files-found: error
 diff --git a/codex-rs/app-server/Cargo.toml b/codex-rs/app-server/Cargo.toml
@@ -1009,6 +1040,18 @@ index c1b6269..923222f 100644
          name: "custom-provider".to_string(),
          base_url: Some(server.uri()),
          requires_openai_auth: true,
+diff --git a/codex-rs/app-server/tests/suite/v2/guardian_v2_history_tests.rs b/codex-rs/app-server/tests/suite/v2/guardian_v2_history_tests.rs
+index 7f8ea10..3d512ce 100644
+--- a/codex-rs/app-server/tests/suite/v2/guardian_v2_history_tests.rs
++++ b/codex-rs/app-server/tests/suite/v2/guardian_v2_history_tests.rs
+@@ -217,6 +217,7 @@ async fn guardians_retain_evidence_after_compaction_and_discard_it_after_rollbac
+     let (mcp_url, mcp_server) = start_mcp_server(/*sensitive_action*/ None).await?;
+     let codex_home = TempDir::new()?;
+     let mut mock_config = MockResponsesConfig::new(&responses_url)
++        .with_model_provider("openai")
+         .with_provider_name("OpenAI")
+         .with_provider_config("requires_openai_auth = true\nsupports_websockets = false")
+         .with_root_config("approvals_reviewer = \"auto_review\"\nmodel_auto_compact_token_limit = 1000000")
 diff --git a/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs b/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs
 new file mode 100644
 index 0000000..63f94f7
@@ -1561,10 +1604,18 @@ index 0000000..63f94f7
 +    Ok(())
 +}
 diff --git a/codex-rs/app-server/tests/suite/v2/thread_settings_update.rs b/codex-rs/app-server/tests/suite/v2/thread_settings_update.rs
-index dee123f..f33681c 100644
+index dee123f..9a711be 100644
 --- a/codex-rs/app-server/tests/suite/v2/thread_settings_update.rs
 +++ b/codex-rs/app-server/tests/suite/v2/thread_settings_update.rs
-@@ -36,6 +36,8 @@ use serde_json::json;
+@@ -23,6 +23,7 @@ use codex_app_server_protocol::TurnStartParams;
+ use codex_app_server_protocol::TurnStartResponse;
+ use codex_app_server_protocol::UserInput as V2UserInput;
+ use codex_core::test_support::all_model_presets;
++use codex_features::Feature;
+ use codex_protocol::config_types::CollaborationMode;
+ use codex_protocol::config_types::ModeKind;
+ use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
+@@ -36,6 +37,8 @@ use serde_json::json;
  use std::time::Duration;
  use tempfile::TempDir;
  use tokio::time::timeout;
@@ -1572,6 +1623,20 @@ index dee123f..f33681c 100644
 +mod provider_selection_integration;
  
  const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+ 
+@@ -46,7 +49,12 @@ async fn thread_settings_update_emits_notification_and_updates_future_turns() ->
+     ])
+     .await;
+     let codex_home = TempDir::new()?;
+-    create_config_toml(codex_home.path(), &server.uri())?;
++    MockResponsesConfig::new(&server.uri())
++        .with_model_provider("openai")
++        .with_root_config("compact_prompt = \"compact\"\nmodel_auto_compact_token_limit = 200000")
++        .with_provider_config("supports_websockets = false")
++        .enable_feature(Feature::FastMode)
++        .write(codex_home.path())?;
+     write_models_cache(codex_home.path())?;
+     let (model_id, service_tier_id) = service_tier_model_and_tier_id()?;
  
 diff --git a/codex-rs/codex-api/src/endpoint/external_models_tests.rs b/codex-rs/codex-api/src/endpoint/external_models_tests.rs
 new file mode 100644
