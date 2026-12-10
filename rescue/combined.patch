@@ -1540,10 +1540,10 @@ index dee123f..f33681c 100644
  
 diff --git a/codex-rs/codex-api/src/endpoint/external_models_tests.rs b/codex-rs/codex-api/src/endpoint/external_models_tests.rs
 new file mode 100644
-index 0000000..17dcf4f
+index 0000000..eba06a6
 --- /dev/null
 +++ b/codex-rs/codex-api/src/endpoint/external_models_tests.rs
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,163 @@
 +use super::*;
 +use crate::auth::AuthProvider;
 +use crate::provider::RetryConfig;
@@ -1648,30 +1648,79 @@ index 0000000..17dcf4f
 +    let (models, _) = client.list_external_models("https://fixture.invalid/models".to_string(), HeaderMap::new(), |_| panic!("rich metadata must not use fallback"))
 +        .await.expect("rich catalog");
 +    assert_eq!(models, vec![expected]);
++
++    // External providers can advertise rich model metadata without the
++    // Codex-specific instruction fields. That catalog remains discoverable,
++    // with the same empty-instruction behavior used for ID-only entries.
++    let mut expected_without_instructions = fixture_model("rich-without-instructions".to_string());
++    expected_without_instructions.context_window = Some(654321);
++    let mut body = serde_json::to_value(ModelsResponse {
++        models: vec![expected_without_instructions.clone()],
++    })
++    .expect("rich response without instructions");
++    body["models"][0]
++        .as_object_mut()
++        .expect("rich model object")
++        .remove("base_instructions");
++    let (client, _) = client(body);
++    let (models, _) = client
++        .list_external_models(
++            "https://fixture.invalid/models".to_string(),
++            HeaderMap::new(),
++            |_| panic!("rich metadata must not use fallback"),
++        )
++        .await
++        .expect("rich catalog without model-specific instructions");
++    assert_eq!(models.len(), 1);
++    assert_eq!(models[0].slug, expected_without_instructions.slug);
++    assert_eq!(models[0].context_window, Some(654321));
++    assert_eq!(
++        models[0]
++            .model_messages
++            .as_ref()
++            .and_then(|messages| messages.instructions_template.as_deref()),
++        Some("")
++    );
 +}
 +
 +#[tokio::test]
 +async fn provider_selection_official_decoder_remains_strict_and_external_rejects_invalid_ids() {
 +    let (client, _) = client(json!({"data": [{"id": "opaque-id"}]}));
 +    assert!(client.list_models("https://fixture.invalid/models".to_string(), HeaderMap::new()).await.is_err());
++
++    let mut rich_without_instructions = serde_json::to_value(ModelsResponse {
++        models: vec![fixture_model("strict-official-fixture".to_string())],
++    })
++    .expect("rich official response");
++    rich_without_instructions["models"][0]
++        .as_object_mut()
++        .expect("rich model object")
++        .remove("base_instructions");
++    let (client, _) = client(rich_without_instructions);
++    assert!(client
++        .list_models("https://fixture.invalid/models".to_string(), HeaderMap::new())
++        .await
++        .is_err());
++
 +    for body in [json!({"data": [{"id": " "}]}), json!({"data": [{"id": 42}]}), json!({"error": "denied"})] {
 +        let (client, _) = self::client(body);
 +        assert!(client.list_external_models("https://fixture.invalid/models".to_string(), HeaderMap::new(), fixture_model).await.is_err());
 +    }
 +}
 diff --git a/codex-rs/codex-api/src/endpoint/models.rs b/codex-rs/codex-api/src/endpoint/models.rs
-index ecd50a0..97963b4 100644
+index ecd50a0..3238f2e 100644
 --- a/codex-rs/codex-api/src/endpoint/models.rs
 +++ b/codex-rs/codex-api/src/endpoint/models.rs
-@@ -9,6 +9,7 @@ use codex_protocol::openai_models::ModelsResponse;
+@@ -9,6 +9,8 @@ use codex_protocol::openai_models::ModelsResponse;
  use http::HeaderMap;
  use http::Method;
  use http::header::ETAG;
 +use serde::Deserialize;
++use serde_json::Value;
  use std::sync::Arc;
  
  pub struct ModelsClient<T: HttpTransport> {
-@@ -48,18 +49,7 @@ impl<T: HttpTransport> ModelsClient<T> {
+@@ -48,18 +50,7 @@ impl<T: HttpTransport> ModelsClient<T> {
          request_url: String,
          extra_headers: HeaderMap,
      ) -> Result<(Vec<ModelInfo>, Option<String>), ApiError> {
@@ -1691,7 +1740,7 @@ index ecd50a0..97963b4 100644
  
          let header_etag = resp
              .headers
-@@ -77,8 +67,74 @@ impl<T: HttpTransport> ModelsClient<T> {
+@@ -77,8 +68,130 @@ impl<T: HttpTransport> ModelsClient<T> {
  
          Ok((models, header_etag))
      }
@@ -1711,19 +1760,43 @@ index ecd50a0..97963b4 100644
 +            .get(ETAG)
 +            .and_then(|value| value.to_str().ok())
 +            .map(ToString::to_string);
-+        let response: ExternalModelsResponse = serde_json::from_slice(&resp.body).map_err(|err| {
-+            ApiError::Stream(format!("failed to decode external models response: {err}"))
++        let mut response: Value = serde_json::from_slice(&resp.body).map_err(|err| {
++            ApiError::Stream(format!("failed to decode external models response JSON: {err}"))
 +        })?;
-+        let models = match response {
-+            ExternalModelsResponse::Codex(ModelsResponse { models }) => models,
-+            ExternalModelsResponse::OpenAi { data } => {
-+                if data.iter().any(|model| model.id.trim().is_empty()) {
-+                    return Err(ApiError::Stream(
-+                        "external model catalog contains an empty ID".to_string(),
-+                    ));
-+                }
-+                data.into_iter().map(|model| model_from_id(model.id)).collect()
++        let models = if response.get("models").and_then(Value::as_array).is_some()
++            || (response.get("models").is_some()
++                && response.get("data").and_then(Value::as_array).is_none())
++        {
++            // ModelInfo permits missing instructions, and external providers may
++            // advertise rich metadata without Codex-specific prompt text. The
++            // native ModelsResponse deserializer requires one of its instruction
++            // fields, so add the same empty fallback that get_model_instructions
++            // already uses for a missing template. Keep list_models strict for
++            // the official provider.
++            add_external_instruction_fallbacks(&mut response)?;
++            let ModelsResponse { models } = serde_json::from_value(response).map_err(|err| {
++                ApiError::Stream(format!(
++                    "failed to decode external Codex models response: {err}"
++                ))
++            })?;
++            models
++        } else if response.get("data").is_some() {
++            let ExternalOpenAiModelsResponse { data } =
++                serde_json::from_value(response).map_err(|err| {
++                    ApiError::Stream(format!(
++                        "failed to decode external OpenAI models response: {err}"
++                    ))
++                })?;
++            if data.iter().any(|model| model.id.trim().is_empty()) {
++                return Err(ApiError::Stream(
++                    "external model catalog contains an empty ID".to_string(),
++                ));
 +            }
++            data.into_iter().map(|model| model_from_id(model.id)).collect()
++        } else {
++            return Err(ApiError::Stream(
++                "external model catalog must contain a `models` or `data` array".to_string(),
++            ));
 +        };
 +        Ok((models, header_etag))
 +    }
@@ -1747,11 +1820,43 @@ index ecd50a0..97963b4 100644
 +    }
  }
  
++fn add_external_instruction_fallbacks(response: &mut Value) -> Result<(), ApiError> {
++    let models = response
++        .get_mut("models")
++        .and_then(Value::as_array_mut)
++        .ok_or_else(|| {
++            ApiError::Stream(
++                "external Codex model catalog must contain a `models` array".to_string(),
++            )
++        })?;
++
++    for (index, model) in models.iter_mut().enumerate() {
++        let Some(model) = model.as_object_mut() else {
++            return Err(ApiError::Stream(format!(
++                "external Codex model at index {index} must be an object"
++            )));
++        };
++        let has_model_instructions = model
++            .get("model_messages")
++            .and_then(Value::as_object)
++            .and_then(|messages| messages.get("instructions_template"))
++            .is_some_and(|instructions| !instructions.is_null());
++        let has_legacy_instructions = model
++            .get("base_instructions")
++            .is_some_and(|instructions| !instructions.is_null());
++        if !has_model_instructions && !has_legacy_instructions {
++            model.insert(
++                "base_instructions".to_string(),
++                Value::String(String::new()),
++            );
++        }
++    }
++    Ok(())
++}
++
 +#[derive(Deserialize)]
-+#[serde(untagged)]
-+enum ExternalModelsResponse {
-+    Codex(ModelsResponse),
-+    OpenAi { data: Vec<ExternalModelId> },
++struct ExternalOpenAiModelsResponse {
++    data: Vec<ExternalModelId>,
 +}
 +
 +#[derive(Deserialize)]
