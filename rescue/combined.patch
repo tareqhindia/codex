@@ -241,6 +241,26 @@ index 0000000..20281a0
 +            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/codex-windows-sandbox-setup.exe
 +          retention-days: 7
 +          if-no-files-found: error
+diff --git a/codex-rs/app-server/Cargo.toml b/codex-rs/app-server/Cargo.toml
+index 2f08b0f..21201ff 100644
+--- a/codex-rs/app-server/Cargo.toml
++++ b/codex-rs/app-server/Cargo.toml
+@@ -75,6 +75,7 @@ codex-memories-write = { workspace = true }
+ codex-mcp = { workspace = true }
+ codex-mcp-extension = { workspace = true }
+ codex-model-provider = { workspace = true }
++codex-model-provider-info = { workspace = true }
+ codex-models-manager = { workspace = true }
+ codex-protocol = { workspace = true }
+ codex-queue-extension = { workspace = true }
+@@ -125,7 +126,6 @@ axum = { workspace = true, default-features = false, features = [
+     "tokio",
+ ] }
+ base64 = { workspace = true }
+-codex-model-provider-info = { workspace = true }
+ codex-utils-cargo-bin = { workspace = true }
+ core_test_support = { workspace = true }
+ flate2 = { workspace = true }
 diff --git a/codex-rs/app-server/src/message_processor.rs b/codex-rs/app-server/src/message_processor.rs
 index e838e57..e04a422 100644
 --- a/codex-rs/app-server/src/message_processor.rs
