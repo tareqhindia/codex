@@ -1325,7 +1325,7 @@ index 0000000..7ff32a6
 +        let requests = server.received_requests().await.unwrap();
 +        let requests = requests
 +            .iter()
-+            .filter(|request| request.url.path() == "/v1/responses")
++            .filter(|request| request.method == "POST" && request.url.path() == "/v1/responses")
 +            .collect::<Vec<_>>();
 +        assert!(
 +            requests.len() >= minimum_requests,
