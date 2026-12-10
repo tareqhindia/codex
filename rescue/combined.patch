@@ -115,11 +115,53 @@ index e838e57..e04a422 100644
                      )
                      .await
              }
+diff --git a/codex-rs/app-server/src/models.rs b/codex-rs/app-server/src/models.rs
+index 1063e64..107ca04 100644
+--- a/codex-rs/app-server/src/models.rs
++++ b/codex-rs/app-server/src/models.rs
+@@ -24,7 +24,7 @@ pub async fn supported_models(
+         .collect()
+ }
+ 
+-fn model_from_preset(preset: ModelPreset) -> Model {
++pub(crate) fn model_from_preset(preset: ModelPreset) -> Model {
+     Model {
+         id: preset.id.to_string(),
+         model: preset.model.to_string(),
+@@ -66,6 +66,20 @@ fn model_from_preset(preset: ModelPreset) -> Model {
+     }
+ }
+ 
++/// Convert a provider-owned catalog entry into the selector understood by the
++/// Desktop model picker. The qualified selector is removed before it reaches
++/// the upstream Responses request.
++pub(crate) fn provider_model_from_preset(provider_id: &str, preset: ModelPreset) -> Model {
++    let mut model = model_from_preset(preset);
++    let native_model = model.model.clone();
++    let qualified = format!("codex-provider:{provider_id}:{native_model}");
++    model.id = qualified.clone();
++    model.model = qualified;
++    model.display_name = format!("{} / {native_model}", model.display_name);
++    model.is_default = false;
++    model
++}
++
+ fn reasoning_efforts_from_preset(
+     efforts: Vec<ReasoningEffortPreset>,
+ ) -> Vec<ReasoningEffortOption> {
 diff --git a/codex-rs/app-server/src/request_processors.rs b/codex-rs/app-server/src/request_processors.rs
-index 4b22aca..b83d684 100644
+index 4b22aca..eb5874d 100644
 --- a/codex-rs/app-server/src/request_processors.rs
 +++ b/codex-rs/app-server/src/request_processors.rs
-@@ -556,6 +556,7 @@ mod persisted_resume_settings;
+@@ -428,6 +428,7 @@ use codex_mcp::read_mcp_resource as read_mcp_resource_without_thread;
+ use codex_mcp::resolve_oauth_scopes;
+ use codex_memories_write::clear_memory_roots_contents;
+ use codex_model_provider::create_model_provider;
++use codex_model_provider::ModelProvider;
+ use codex_models_manager::collaboration_mode_presets::builtin_collaboration_mode_presets;
+ use codex_protocol::ThreadId;
+ use codex_protocol::config_types::CollaborationMode;
+@@ -556,6 +557,7 @@ mod persisted_resume_settings;
  mod plugins;
  mod process_exec_processor;
  mod projects;
@@ -128,10 +170,18 @@ index 4b22aca..b83d684 100644
  mod search;
  mod thread_enrichment;
 diff --git a/codex-rs/app-server/src/request_processors/catalog_processor.rs b/codex-rs/app-server/src/request_processors/catalog_processor.rs
-index 0b2178e..42b7fed 100644
+index 0b2178e..0a640de 100644
 --- a/codex-rs/app-server/src/request_processors/catalog_processor.rs
 +++ b/codex-rs/app-server/src/request_processors/catalog_processor.rs
-@@ -173,6 +173,7 @@ impl CatalogRequestProcessor {
+@@ -1,6 +1,7 @@
+ use super::*;
+ use codex_core::config::permission_profile_catalog;
+ use codex_hooks::HookListEntryHandler;
++use codex_models_manager::manager::RefreshStrategy;
+ use futures::StreamExt;
+ 
+ #[derive(Clone)]
+@@ -173,6 +174,7 @@ impl CatalogRequestProcessor {
          Self::list_models(
              self.thread_manager.clone(),
              self.config.http_client_factory(),
@@ -139,7 +189,7 @@ index 0b2178e..42b7fed 100644
              params,
          )
          .await
-@@ -243,6 +244,7 @@ impl CatalogRequestProcessor {
+@@ -243,6 +245,7 @@ impl CatalogRequestProcessor {
      async fn list_models(
          thread_manager: Arc<ThreadManager>,
          http_client_factory: codex_http_client::HttpClientFactory,
@@ -147,7 +197,7 @@ index 0b2178e..42b7fed 100644
          params: ModelListParams,
      ) -> Result<ModelListResponse, JSONRPCErrorError> {
          let ModelListParams {
-@@ -250,12 +252,13 @@ impl CatalogRequestProcessor {
+@@ -250,12 +253,39 @@ impl CatalogRequestProcessor {
              cursor,
              include_hidden,
          } = params;
@@ -155,10 +205,37 @@ index 0b2178e..42b7fed 100644
 +        let mut models = supported_models(
              thread_manager,
              include_hidden.unwrap_or(false),
-             http_client_factory,
+-            http_client_factory,
++            http_client_factory.clone(),
          )
          .await;
-+        super::provider_selection::extend_models(&mut models, &config);
++        let external = config
++            .model_providers
++            .iter()
++            .filter(|(provider_id, _)| provider_id.as_str() != "openai")
++            .map(|(provider_id, provider_info)| {
++                let provider_id = provider_id.clone();
++                let provider = create_model_provider(provider_info.clone(), None);
++                let codex_home = config.codex_home.to_path_buf();
++                let http_client_factory = http_client_factory.clone();
++                async move {
++                    provider
++                        .models_manager_for_provider(
++                            codex_home,
++                            &provider_id,
++                            /*config_model_catalog*/ None,
++                        )
++                        .list_models(RefreshStrategy::OnlineIfUncached, http_client_factory)
++                        .await
++                        .into_iter()
++                        .filter(|preset| include_hidden.unwrap_or(false) || preset.show_in_picker)
++                        .map(|preset| crate::models::provider_model_from_preset(&provider_id, preset))
++                        .collect::<Vec<_>>()
++                }
++            });
++        for provider_models in futures::future::join_all(external).await {
++            models.extend(provider_models);
++        }
          let total = models.len();
  
          if total == 0 {
@@ -188,14 +265,13 @@ index a480bd7..bb39840 100644
          personality: None,
 diff --git a/codex-rs/app-server/src/request_processors/provider_selection.rs b/codex-rs/app-server/src/request_processors/provider_selection.rs
 new file mode 100644
-index 0000000..5de60c3
+index 0000000..4be8632
 --- /dev/null
 +++ b/codex-rs/app-server/src/request_processors/provider_selection.rs
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,49 @@
 +//! Provider-qualified model IDs using the existing Desktop model/settings RPCs.
 +//! These IDs are selectors only and must never be sent upstream as model names.
 +use super::*;
-+use codex_app_server_protocol::Model;
 +
 +const PREFIX: &str = "codex-provider:";
 +
@@ -206,7 +282,9 @@ index 0000000..5de60c3
 +    let (provider, model) = value
 +        .split_once(':')
 +        .ok_or_else(|| invalid_request("invalid provider-qualified model"))?;
-+    if !matches!(provider, "openai" | "xingchi" | "omniai" | "agentrouter")
++    if provider.is_empty()
++        || provider.len() > 128
++        || provider.chars().any(char::is_control)
 +        || model.is_empty()
 +        || model.len() > 128
 +        || model.chars().any(char::is_control)
@@ -237,97 +315,37 @@ index 0000000..5de60c3
 +    Ok(selection)
 +}
 +
-+pub(super) fn extend_models(models: &mut Vec<Model>, config: &Config) {
-+    if !config
-+        .model_providers
-+        .values()
-+        .any(|provider| !provider.picker_models.is_empty())
-+    {
-+        return;
-+    }
-+    let native = models.clone();
-+    for provider_id in ["openai", "xingchi", "omniai", "agentrouter"] {
-+        let Some(provider) = config.model_providers.get(provider_id) else {
-+            continue;
-+        };
-+        // The original active provider's native catalog supplies a return path.
-+        // Other providers require explicit verified model IDs, never guesses.
-+        let mut model_ids = provider.picker_models.clone();
-+        if provider_id == config.model_provider_id {
-+            model_ids.extend(native.iter().map(|model| model.model.clone()));
-+        }
-+        model_ids.sort();
-+        model_ids.dedup();
-+        for model_id in model_ids {
-+            let known = native.iter().find(|model| model.model == model_id);
-+            let mut model = known.cloned().unwrap_or_else(|| Model {
-+                id: model_id.clone(),
-+                model: model_id.clone(),
-+                upgrade: None,
-+                upgrade_info: None,
-+                availability_nux: None,
-+                display_name: model_id.clone(),
-+                description: String::new(),
-+                model_specialty: None,
-+                hidden: false,
-+                supported_reasoning_efforts: Vec::new(),
-+                default_reasoning_effort: codex_protocol::openai_models::ReasoningEffort::None,
-+                input_modalities: vec![codex_protocol::openai_models::InputModality::Text],
-+                supports_personality: false,
-+                multi_agent_version: None,
-+                additional_speed_tiers: Vec::new(),
-+                service_tiers: Vec::new(),
-+                default_service_tier: None,
-+                is_default: false,
-+            });
-+            model.id = format!("{PREFIX}{provider_id}:{model_id}");
-+            model.model = model.id.clone();
-+            model.display_name = format!("{} / {model_id}", provider.name);
-+            model.description = if known.is_some() {
-+                format!("Direct connection to {}", provider.name)
-+            } else {
-+                format!(
-+                    "Direct connection to {}; model capabilities are not in the catalog",
-+                    provider.name
-+                )
-+            };
-+            model.is_default = false;
-+            model.hidden = false;
-+            model.upgrade = None;
-+            model.upgrade_info = None;
-+            model.availability_nux = None;
-+            // An explicit model name does not establish provider service tiers.
-+            model.additional_speed_tiers.clear();
-+            model.service_tiers.clear();
-+            model.default_service_tier = None;
-+            models.push(model);
-+        }
-+    }
-+}
-+
 +#[cfg(test)]
 +#[path = "provider_selection_tests.rs"]
 +mod tests;
 diff --git a/codex-rs/app-server/src/request_processors/provider_selection_tests.rs b/codex-rs/app-server/src/request_processors/provider_selection_tests.rs
 new file mode 100644
-index 0000000..ab8c399
+index 0000000..092cc62
 --- /dev/null
 +++ b/codex-rs/app-server/src/request_processors/provider_selection_tests.rs
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,39 @@
 +use super::*;
 +use pretty_assertions::assert_eq;
 +
 +#[test]
 +fn provider_selection_decodes_only_explicit_selectors() {
 +    assert_eq!(decode("gpt-test").unwrap(), None);
-+    for provider in ["openai", "xingchi", "omniai", "agentrouter"] {
++    for provider in [
++        "openai",
++        "xingchi",
++        "omniai",
++        "agentrouter",
++        "future-provider",
++        "future.provider",
++    ] {
 +        assert_eq!(
 +            decode(&format!("codex-provider:{provider}:model:version")).unwrap(),
 +            Some((provider, "model:version"))
 +        );
 +    }
 +    for value in [
-+        "codex-provider:other:model",
++        "codex-provider::model",
++        "codex-provider:future-provider:",
 +        "codex-provider:xingchi:",
 +        "codex-provider:omniai:model\n",
 +    ] {
@@ -346,10 +364,10 @@ index 0000000..ab8c399
 +    assert_eq!(model.as_deref(), Some("gpt-test"));
 +}
 diff --git a/codex-rs/app-server/src/request_processors/thread_processor.rs b/codex-rs/app-server/src/request_processors/thread_processor.rs
-index fe4bec3..09f8338 100644
+index fe4bec3..4da8cf3 100644
 --- a/codex-rs/app-server/src/request_processors/thread_processor.rs
 +++ b/codex-rs/app-server/src/request_processors/thread_processor.rs
-@@ -460,6 +460,163 @@ enum RunningThreadResumeResult {
+@@ -460,6 +460,154 @@ enum RunningThreadResumeResult {
  }
  
  impl ThreadRequestProcessor {
@@ -374,7 +392,9 @@ index fe4bec3..09f8338 100644
 +        let (thread_id, thread) = self.load_thread(thread_id).await?;
 +        ensure_direct_input_allowed(thread.as_ref()).await?;
 +        let current_config = thread.config().await;
-+        if current_config.model_provider_id == provider_id {
++        if current_config.model_provider_id == provider_id
++            && current_config.model.as_deref() == Some(model)
++        {
 +            return Ok(permit);
 +        }
 +        if thread.has_active_turn().await {
@@ -386,17 +406,6 @@ index fe4bec3..09f8338 100644
 +            .model_providers
 +            .get(provider_id)
 +            .ok_or_else(|| invalid_request("provider is not configured"))?;
-+        if !target
-+            .picker_models
-+            .iter()
-+            .any(|candidate| candidate == model)
-+            && provider_id != self.config.model_provider_id
-+            && provider_id != "openai"
-+        {
-+            return Err(invalid_request(
-+                "model is not in the configured provider picker catalog",
-+            ));
-+        }
 +        let rollback = ThreadRevertRuntimeSnapshot {
 +            config: current_config.as_ref().clone(),
 +            settings: thread.restorable_thread_settings().await,
@@ -513,7 +522,7 @@ index fe4bec3..09f8338 100644
      #[allow(clippy::too_many_arguments)]
      pub(crate) fn new(
          auth_manager: Arc<AuthManager>,
-@@ -2280,8 +2437,14 @@ impl ThreadRequestProcessor {
+@@ -2280,8 +2428,14 @@ impl ThreadRequestProcessor {
              thread_status,
              /*has_live_in_progress_turn*/ false,
          );
@@ -530,7 +539,7 @@ index fe4bec3..09f8338 100644
          Ok(ThreadRevertResponse {
              thread,
              turns_backwards_cursor,
-@@ -2356,7 +2519,7 @@ impl ThreadRequestProcessor {
+@@ -2356,7 +2510,7 @@ impl ThreadRequestProcessor {
          params: ThreadCompactStartParams,
      ) -> Result<ThreadCompactStartResponse, JSONRPCErrorError> {
          let ThreadCompactStartParams { thread_id } = params;
@@ -633,10 +642,10 @@ index c1b6269..21a5b9a 100644
          requires_openai_auth: true,
 diff --git a/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs b/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs
 new file mode 100644
-index 0000000..1797c92
+index 0000000..8143335
 --- /dev/null
 +++ b/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs
-@@ -0,0 +1,417 @@
+@@ -0,0 +1,476 @@
 +use super::*;
 +use codex_app_server_protocol::ModelListResponse;
 +use codex_app_server_protocol::ThreadCompactStartParams;
@@ -684,6 +693,56 @@ index 0000000..1797c92
 +
 +async fn fixture_server(label: &str) -> wiremock::MockServer {
 +    let server = responses::start_mock_server().await;
++    Mock::given(method("GET"))
++        .and(path("/v1/models"))
++        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
++            "models": [{
++                "slug": "mock-model",
++                "display_name": format!("{label} model"),
++                "description": "fixture model",
++                "default_reasoning_level": null,
++                "supported_reasoning_levels": [],
++                "shell_type": "shell_command",
++                "visibility": "list",
++                "supported_in_api": true,
++                "priority": 0,
++                "additional_speed_tiers": [],
++                "service_tiers": [],
++                "default_service_tier": null,
++                "availability_nux": null,
++                "upgrade": null,
++                "model_messages": null,
++                "include_skills_usage_instructions": false,
++                "include_plugin_usage_instructions": false,
++                "include_apps_usage_instructions": true,
++                "supports_reasoning_summary_parameter": true,
++                "default_reasoning_summary": "auto",
++                "support_verbosity": false,
++                "default_verbosity": null,
++                "apply_patch_tool_type": null,
++                "web_search_tool_type": "text",
++                "truncation_policy": {"mode": "bytes", "limit": 10000},
++                "supports_image_detail_original": false,
++                "context_window": 100000,
++                "max_context_window": 100000,
++                "auto_compact_token_limit": null,
++                "comp_hash": null,
++                "effective_context_window_percent": 95,
++                "experimental_supported_tools": [],
++                "input_modalities": ["text"],
++                "supports_search_tool": false,
++                "use_responses_lite": false,
++                "node_repl_auto_review_required": false,
++                "node_repl_disabled": false,
++                "auto_review_model_override": null,
++                "model_specialty": null,
++                "tool_mode": null,
++                "multi_agent_version": null,
++                "multi_agent_reasoning_effort": null
++            }]
++        })))
++        .mount(&server)
++        .await;
 +    Mock::given(method("POST"))
 +        .and(path("/v1/responses"))
 +        .respond_with(PortableProvider(label.to_owned()))
@@ -745,11 +804,16 @@ index 0000000..1797c92
 +    let xingchi = fixture_server("xingchi").await;
 +    let omniai = fixture_server("omniai").await;
 +    let agentrouter = fixture_server("agentrouter").await;
++    let future = fixture_server("future").await;
 +    let codex_home = TempDir::new()?;
 +    let mut extra = String::new();
-+    for (id, server) in [("omniai", &omniai), ("agentrouter", &agentrouter)] {
++    for (id, server) in [
++        ("omniai", &omniai),
++        ("agentrouter", &agentrouter),
++        ("future-provider", &future),
++    ] {
 +        extra.push_str(&format!(
-+            "\n[model_providers.{id}]\nname = '{id}'\nbase_url = '{}/v1'\nwire_api = 'responses'\npicker_models = ['mock-model']\nexperimental_bearer_token = 'fixture-{id}'\n",
++            "\n[model_providers.{id}]\nname = '{id}'\nbase_url = '{}/v1'\nwire_api = 'responses'\nexperimental_bearer_token = 'fixture-{id}'\n",
 +            server.uri(),
 +        ));
 +    }
@@ -757,7 +821,7 @@ index 0000000..1797c92
 +        .with_model_provider("xingchi")
 +        .with_provider_name("xingchi")
 +        .with_root_config("compact_prompt = 'compact'\nmodel_auto_compact_token_limit = 10000000")
-+        .with_provider_config("picker_models = ['mock-model', 'fixture-new-model']\nexperimental_bearer_token = 'fixture-xingchi'")
++        .with_provider_config("experimental_bearer_token = 'fixture-xingchi'")
 +        .with_extra_config(&extra).write(codex_home.path())?;
 +    write_models_cache(codex_home.path())?;
 +    let config_before = std::fs::read(codex_home.path().join("config.toml"))?;
@@ -772,14 +836,14 @@ index 0000000..1797c92
 +        .send_raw_request("model/list", Some(json!({"includeHidden": true})))
 +        .await?;
 +    let models: ModelListResponse = timeout(WAIT, mcp.read_response(list_id)).await??;
-+    let uncatalogued = models
++    let qualified = models
 +        .data
 +        .iter()
-+        .find(|model| model.model == "codex-provider:xingchi:fixture-new-model")
-+        .expect("explicit model entry");
-+    assert!(uncatalogued.supported_reasoning_efforts.is_empty());
++        .find(|model| model.model == "codex-provider:xingchi:mock-model")
++        .expect("dynamic provider model entry");
++    assert!(qualified.supported_reasoning_efforts.is_empty());
 +    assert_eq!(
-+        uncatalogued.input_modalities,
++        qualified.input_modalities,
 +        vec![codex_protocol::openai_models::InputModality::Text]
 +    );
 +    for provider in ["omniai", "agentrouter"] {
@@ -790,6 +854,10 @@ index 0000000..1797c92
 +                .any(|model| model.model == format!("codex-provider:{provider}:mock-model"))
 +        );
 +    }
++    assert!(models
++        .data
++        .iter()
++        .any(|model| model.model == "codex-provider:future-provider:mock-model"));
 +    for _ in 0..3 {
 +        for provider in ["omniai", "agentrouter", "xingchi"] {
 +            let id = mcp
@@ -924,9 +992,9 @@ index 0000000..1797c92
 +    let codex_home = TempDir::new()?;
 +    MockResponsesConfig::new(&original.uri()).with_model_provider("xingchi")
 +        .with_provider_name("xingchi")
-+        .with_provider_config("picker_models = ['mock-model']")
++        .with_provider_config("experimental_bearer_token = 'fixture-xingchi'")
 +        .with_root_config("compact_prompt = 'compact'\nmodel_auto_compact_token_limit = 10000000")
-+        .with_extra_config(&format!("[model_providers.omniai]\nname = 'omniai'\nbase_url = '{}/v1'\nwire_api = 'responses'\npicker_models = ['mock-model']", alternate.uri()))
++        .with_extra_config(&format!("[model_providers.omniai]\nname = 'omniai'\nbase_url = '{}/v1'\nwire_api = 'responses'\nexperimental_bearer_token = 'fixture-omniai'", alternate.uri()))
 +        .write(codex_home.path())?;
 +    write_models_cache(codex_home.path())?;
 +    let mut mcp = TestAppServer::builder()
@@ -1004,8 +1072,8 @@ index 0000000..1797c92
 +    let codex_home = TempDir::new()?;
 +    MockResponsesConfig::new(&original.uri()).with_model_provider("xingchi")
 +        .with_provider_name("xingchi")
-+        .with_provider_config("picker_models = ['mock-model']")
-+        .with_extra_config(&format!("[model_providers.omniai]\nname = 'omniai'\nbase_url = '{}/v1'\nwire_api = 'responses'\npicker_models = ['mock-model']", alternate.uri()))
++        .with_provider_config("experimental_bearer_token = 'fixture-xingchi'")
++        .with_extra_config(&format!("[model_providers.omniai]\nname = 'omniai'\nbase_url = '{}/v1'\nwire_api = 'responses'\nexperimental_bearer_token = 'fixture-omniai'", alternate.uri()))
 +        .write(codex_home.path())?;
 +    write_models_cache(codex_home.path())?;
 +    let mut mcp = TestAppServer::builder()
@@ -1874,6 +1942,21 @@ index e404369..e51e09a 100644
              latest_rate_limits: None,
              latest_token_usage_record: None,
              server_reasoning_included: false,
+diff --git a/codex-rs/core/src/thread_manager.rs b/codex-rs/core/src/thread_manager.rs
+index e2cfe7c..b84f54e 100644
+--- a/codex-rs/core/src/thread_manager.rs
++++ b/codex-rs/core/src/thread_manager.rs
+@@ -374,8 +374,9 @@ pub fn build_models_manager(
+     auth_manager: Arc<AuthManager>,
+ ) -> SharedModelsManager {
+     let provider = create_model_provider(config.model_provider.clone(), Some(auth_manager));
+-    provider.models_manager(
++    provider.models_manager_for_provider(
+         config.codex_home.to_path_buf(),
++        &config.model_provider_id,
+         config.model_catalog.clone(),
+     )
+ }
 diff --git a/codex-rs/core/tests/responses_headers.rs b/codex-rs/core/tests/responses_headers.rs
 index 9beca45..5b9cf81 100644
 --- a/codex-rs/core/tests/responses_headers.rs
@@ -2563,8 +2646,70 @@ index d08af0f..63dbcfa 100644
              name: "Custom Bedrock".to_string(),
              aws: Some(ModelProviderAwsAuthInfo {
                  profile: Some("codex-bedrock".to_string()),
+diff --git a/codex-rs/model-provider/src/models_endpoint.rs b/codex-rs/model-provider/src/models_endpoint.rs
+index 4ccb5b7..27d8b41 100644
+--- a/codex-rs/model-provider/src/models_endpoint.rs
++++ b/codex-rs/model-provider/src/models_endpoint.rs
+@@ -45,6 +45,7 @@ pub(crate) struct OpenAiModelsEndpoint {
+     provider_info: ModelProviderInfo,
+     auth_manager: Option<Arc<AuthManager>>,
+     transport_builder: Arc<dyn ModelsTransportBuilder>,
++    refresh_external: bool,
+ }
+ 
+ impl OpenAiModelsEndpoint {
+@@ -56,9 +57,19 @@ impl OpenAiModelsEndpoint {
+             provider_info,
+             auth_manager,
+             transport_builder: Arc::new(RouteAwareModelsTransportBuilder),
++            refresh_external: false,
+         }
+     }
+ 
++    pub(crate) fn new_external(
++        provider_info: ModelProviderInfo,
++        auth_manager: Option<Arc<AuthManager>>,
++    ) -> Self {
++        let mut endpoint = Self::new(provider_info, auth_manager);
++        endpoint.refresh_external = true;
++        endpoint
++    }
++
+     async fn auth(&self) -> Option<CodexAuth> {
+         match self.auth_manager.as_ref() {
+             Some(auth_manager) => auth_manager.auth().await,
+@@ -134,6 +145,13 @@ impl ModelsEndpointClient for OpenAiModelsEndpoint {
+         Box::pin(OpenAiModelsEndpoint::uses_codex_backend(self))
+     }
+ 
++    fn should_refresh_models(&self) -> ModelsEndpointFuture<'_, bool> {
++        let refresh_external = self.refresh_external;
++        Box::pin(async move {
++            refresh_external || self.uses_codex_backend().await || self.has_command_auth()
++        })
++    }
++
+     fn list_models<'a>(
+         &'a self,
+         client_version: &'a str,
+@@ -376,6 +394,7 @@ mod tests {
+             transport_builder: Arc::new(RecordingTransportBuilder {
+                 observed_request: Arc::clone(&observed_request),
+             }),
++            refresh_external: false,
+         };
+ 
+         endpoint
+@@ -421,6 +440,7 @@ mod tests {
+             transport_builder: Arc::new(RecordingTransportBuilder {
+                 observed_request: Arc::new(Mutex::new(None)),
+             }),
++            refresh_external: false,
+         };
+ 
+         set_default_client_residency_requirement(Some(ResidencyRequirement::Us));
 diff --git a/codex-rs/model-provider/src/provider.rs b/codex-rs/model-provider/src/provider.rs
-index 027850b..58993f8 100644
+index 027850b..0bc446e 100644
 --- a/codex-rs/model-provider/src/provider.rs
 +++ b/codex-rs/model-provider/src/provider.rs
 @@ -219,6 +219,11 @@ pub trait ModelProvider: fmt::Debug + Send + Sync {
@@ -2579,7 +2724,55 @@ index 027850b..58993f8 100644
          codex_api::map_api_error(error)
      }
  
-@@ -568,6 +573,8 @@ mod tests {
+@@ -273,6 +278,19 @@ pub trait ModelProvider: fmt::Debug + Send + Sync {
+         config_model_catalog: Option<ModelsResponse>,
+     ) -> SharedModelsManager;
+ 
++    /// Creates a model manager whose persistent cache is scoped to a config
++    /// provider id. The default preserves providers with an in-process
++    /// catalog; configurable OpenAI-compatible providers override it.
++    fn models_manager_for_provider(
++        &self,
++        codex_home: PathBuf,
++        provider_id: &str,
++        config_model_catalog: Option<ModelsResponse>,
++    ) -> SharedModelsManager {
++        let _ = provider_id;
++        self.models_manager(codex_home, config_model_catalog)
++    }
++
+     /// Creates a model manager with caching disabled.
+     ///
+     /// Providers that fetch model catalogs should override this method. The default uses an
+@@ -465,6 +483,27 @@ impl ModelProvider for ConfiguredModelProvider {
+         }
+     }
+ 
++    fn models_manager_for_provider(
++        &self,
++        codex_home: PathBuf,
++        provider_id: &str,
++        config_model_catalog: Option<ModelsResponse>,
++    ) -> SharedModelsManager {
++        if config_model_catalog.is_some() || provider_id == "openai" {
++            return self.models_manager(codex_home, config_model_catalog);
++        }
++        let endpoint = Arc::new(OpenAiModelsEndpoint::new_external(
++            self.info.clone(),
++            self.auth_manager.clone(),
++        ));
++        Arc::new(OpenAiModelsManager::new_for_provider(
++            codex_home,
++            provider_id,
++            endpoint,
++            self.auth_manager.clone(),
++        ))
++    }
++
+     fn models_manager_without_cache(
+         &self,
+         config_model_catalog: Option<ModelsResponse>,
+@@ -568,6 +607,8 @@ mod tests {
  
      fn provider_for(base_url: String) -> ModelProviderInfo {
          ModelProviderInfo {
@@ -2588,7 +2781,7 @@ index 027850b..58993f8 100644
              name: "mock".into(),
              base_url: Some(base_url),
              env_key: None,
-@@ -664,6 +671,8 @@ mod tests {
+@@ -664,6 +705,8 @@ mod tests {
              ),
              (
                  ModelProviderInfo {
@@ -2597,7 +2790,7 @@ index 027850b..58993f8 100644
                      name: "Azure".to_string(),
                      base_url: Some("https://example.com/openai".to_string()),
                      ..ModelProviderInfo::default()
-@@ -672,6 +681,8 @@ mod tests {
+@@ -672,6 +715,8 @@ mod tests {
              ),
              (
                  ModelProviderInfo {
@@ -2606,7 +2799,7 @@ index 027850b..58993f8 100644
                      name: "Custom".to_string(),
                      base_url: Some("https://example.openai.azure.com/openai/v1".to_string()),
                      ..ModelProviderInfo::default()
-@@ -1003,6 +1014,8 @@ mod tests {
+@@ -1003,6 +1048,8 @@ mod tests {
      fn custom_non_openai_provider_returns_no_account_state() {
          let provider = create_model_provider(
              ModelProviderInfo {
@@ -2615,7 +2808,7 @@ index 027850b..58993f8 100644
                  name: "Custom".to_string(),
                  base_url: Some("http://localhost:1234/v1".to_string()),
                  wire_api: WireApi::Responses,
-@@ -1211,3 +1224,7 @@ mod tests {
+@@ -1211,3 +1258,7 @@ mod tests {
          );
      }
  }
@@ -2656,6 +2849,152 @@ index 0000000..bcf36e6
 +        matches!(ordinary.details(), CodexErrorDetails::Stream(message) if message == "ordinary reconnect")
 +    );
 +}
+diff --git a/codex-rs/models-manager/src/manager.rs b/codex-rs/models-manager/src/manager.rs
+index 45835c3..d890f48 100644
+--- a/codex-rs/models-manager/src/manager.rs
++++ b/codex-rs/models-manager/src/manager.rs
+@@ -41,6 +41,15 @@ pub trait ModelsEndpointClient: fmt::Debug + Send + Sync {
+     /// Returns whether the currently resolved auth can use Codex backend-only models.
+     fn uses_codex_backend(&self) -> ModelsEndpointFuture<'_, bool>;
+ 
++    /// Whether this endpoint represents a configured provider whose own model
++    /// catalog should be refreshed. The default preserves the official Codex
++    /// behavior, where refresh is gated by first-party auth or command auth.
++    fn should_refresh_models(&self) -> ModelsEndpointFuture<'_, bool> {
++        Box::pin(async move {
++            self.uses_codex_backend().await || self.has_command_auth()
++        })
++    }
++
+     /// Fetches the latest remote model catalog and optional ETag.
+     fn list_models<'a>(
+         &'a self,
+@@ -221,6 +230,7 @@ pub struct OpenAiModelsManager {
+     cache: Option<Arc<dyn ModelsCache>>,
+     endpoint_client: SharedModelsEndpointClient,
+     auth_manager: Option<Arc<AuthManager>>,
++    authoritative_remote: bool,
+ }
+ 
+ /// Static model manager backed by an authoritative in-process catalog.
+@@ -245,6 +255,33 @@ impl OpenAiModelsManager {
+             ))),
+             endpoint_client,
+             auth_manager,
++            load_remote_models_from_file().unwrap_or_default(),
++            /*authoritative_remote*/ false,
++        )
++    }
++
++    /// Construct a manager for a configured external provider. Its catalog is
++    /// fetched from that provider and cached under a provider-specific path;
++    /// bundled OpenAI models are never used as a fallback.
++    pub fn new_for_provider(
++        codex_home: PathBuf,
++        provider_id: &str,
++        endpoint_client: Arc<dyn ModelsEndpointClient>,
++        auth_manager: Option<Arc<AuthManager>>,
++    ) -> Self {
++        let cache_path = codex_home
++            .join("models")
++            .join(provider_cache_segment(provider_id))
++            .join(MODEL_CACHE_FILE);
++        Self::new_with_optional_cache(
++            Some(Arc::new(FileModelsCache::new(
++                cache_path,
++                DEFAULT_MODEL_CACHE_TTL,
++            ))),
++            endpoint_client,
++            auth_manager,
++            Vec::new(),
++            /*authoritative_remote*/ true,
+         )
+     }
+ 
+@@ -253,7 +290,13 @@ impl OpenAiModelsManager {
+         endpoint_client: Arc<dyn ModelsEndpointClient>,
+         auth_manager: Option<Arc<AuthManager>>,
+     ) -> Self {
+-        Self::new_with_optional_cache(/*cache*/ None, endpoint_client, auth_manager)
++        Self::new_with_optional_cache(
++            /*cache*/ None,
++            endpoint_client,
++            auth_manager,
++            load_remote_models_from_file().unwrap_or_default(),
++            /*authoritative_remote*/ false,
++        )
+     }
+ 
+     /// Constructs an OpenAI-compatible model manager with a caller-provided cache.
+@@ -265,21 +308,29 @@ impl OpenAiModelsManager {
+         endpoint_client: Arc<dyn ModelsEndpointClient>,
+         auth_manager: Option<Arc<AuthManager>>,
+     ) -> Self {
+-        Self::new_with_optional_cache(Some(cache), endpoint_client, auth_manager)
++        Self::new_with_optional_cache(
++            Some(cache),
++            endpoint_client,
++            auth_manager,
++            load_remote_models_from_file().unwrap_or_default(),
++            /*authoritative_remote*/ false,
++        )
+     }
+ 
+     fn new_with_optional_cache(
+         cache: Option<Arc<dyn ModelsCache>>,
+         endpoint_client: Arc<dyn ModelsEndpointClient>,
+         auth_manager: Option<Arc<AuthManager>>,
++        initial_models: Vec<ModelInfo>,
++        authoritative_remote: bool,
+     ) -> Self {
+-        let remote_models = load_remote_models_from_file().unwrap_or_default();
+         Self {
+-            remote_models: RwLock::new(remote_models),
++            remote_models: RwLock::new(initial_models),
+             etag: RwLock::new(None),
+             cache,
+             endpoint_client,
+             auth_manager,
++            authoritative_remote,
+         }
+     }
+ }
+@@ -435,7 +486,7 @@ impl OpenAiModelsManager {
+     }
+ 
+     async fn should_refresh_models(&self) -> bool {
+-        self.endpoint_client.uses_codex_backend().await || self.endpoint_client.has_command_auth()
++        self.endpoint_client.should_refresh_models().await
+     }
+ 
+     async fn get_etag(&self) -> Option<String> {
+@@ -444,6 +495,10 @@ impl OpenAiModelsManager {
+ 
+     /// Replace the cached remote models and rebuild the derived presets list.
+     async fn apply_remote_models(&self, models: Vec<ModelInfo>) {
++        if self.authoritative_remote {
++            *self.remote_models.write().await = models;
++            return;
++        }
+         // Use the remote models list as the source of truth if it contains at least one
+         // non-hidden model and the user is using ChatGPT auth.
+         let should_use_remote_models_only = !models.is_empty()
+@@ -594,6 +649,15 @@ fn load_remote_models_from_file() -> Result<Vec<ModelInfo>, std::io::Error> {
+     Ok(crate::bundled_models_response()?.models)
+ }
+ 
++fn provider_cache_segment(provider_id: &str) -> String {
++    let mut segment = String::with_capacity(provider_id.len().saturating_mul(2));
++    for byte in provider_id.bytes() {
++        use std::fmt::Write;
++        let _ = write!(segment, "{byte:02x}");
++    }
++    if segment.is_empty() { "provider".to_string() } else { segment }
++}
++
+ fn default_model_from_available(available: Vec<ModelPreset>) -> String {
+     available
+         .iter()
 diff --git a/codex-rs/tui/src/app/tests/recap_generation_tests.rs b/codex-rs/tui/src/app/tests/recap_generation_tests.rs
 index ff3992f..58cef7e 100644
 --- a/codex-rs/tui/src/app/tests/recap_generation_tests.rs
