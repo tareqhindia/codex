@@ -1540,7 +1540,7 @@ index dee123f..f33681c 100644
  
 diff --git a/codex-rs/codex-api/src/endpoint/external_models_tests.rs b/codex-rs/codex-api/src/endpoint/external_models_tests.rs
 new file mode 100644
-index 0000000..eba06a6
+index 0000000..802ddec
 --- /dev/null
 +++ b/codex-rs/codex-api/src/endpoint/external_models_tests.rs
 @@ -0,0 +1,163 @@
@@ -1644,8 +1644,8 @@ index 0000000..eba06a6
 +        serde_json::from_value(json!({"instructions_template": "fixture instructions"}))
 +            .expect("canonical model messages"),
 +    );
-+    let (client, _) = client(serde_json::to_value(ModelsResponse { models: vec![expected.clone()] }).expect("rich response"));
-+    let (models, _) = client.list_external_models("https://fixture.invalid/models".to_string(), HeaderMap::new(), |_| panic!("rich metadata must not use fallback"))
++    let (models_client, _) = client(serde_json::to_value(ModelsResponse { models: vec![expected.clone()] }).expect("rich response"));
++    let (models, _) = models_client.list_external_models("https://fixture.invalid/models".to_string(), HeaderMap::new(), |_| panic!("rich metadata must not use fallback"))
 +        .await.expect("rich catalog");
 +    assert_eq!(models, vec![expected]);
 +
@@ -1685,8 +1685,8 @@ index 0000000..eba06a6
 +
 +#[tokio::test]
 +async fn provider_selection_official_decoder_remains_strict_and_external_rejects_invalid_ids() {
-+    let (client, _) = client(json!({"data": [{"id": "opaque-id"}]}));
-+    assert!(client.list_models("https://fixture.invalid/models".to_string(), HeaderMap::new()).await.is_err());
++    let (models_client, _) = client(json!({"data": [{"id": "opaque-id"}]}));
++    assert!(models_client.list_models("https://fixture.invalid/models".to_string(), HeaderMap::new()).await.is_err());
 +
 +    let mut rich_without_instructions = serde_json::to_value(ModelsResponse {
 +        models: vec![fixture_model("strict-official-fixture".to_string())],
