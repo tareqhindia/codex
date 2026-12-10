@@ -169,6 +169,11 @@ jobs:
           just test -p codex-core -p codex-app-server -p codex-model-provider-info -p codex-model-provider -p codex-models-manager -p codex-api --test-threads 1 -E 'test(compact) | test(portability) | test(retry) | test(reconnect) | test(thread_settings_update)' *>&1 | Tee-Object rescue-evidence/regressions.log
           if ($LASTEXITCODE -ne 0) { throw 'Regression tests failed' }
 
+      - name: Final scoped Clippy
+        run: |
+          just clippy -p codex-core -p codex-app-server -p codex-model-provider -p codex-model-provider-info -p codex-models-manager -p codex-api *>&1 | Tee-Object rescue-evidence/clippy.log
+          if ($LASTEXITCODE -ne 0) { throw 'Scoped lint failed' }
+
       - name: Build one Windows Release candidate using the same dependency cache
         working-directory: codex-rs
         run: |
@@ -177,10 +182,8 @@ jobs:
           & "$env:CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/codex.exe" --version *>&1 | Tee-Object ../rescue-evidence/version.log
           if ($LASTEXITCODE -ne 0) { throw 'Candidate cannot start' }
 
-      - name: Scoped lint validation and final source evidence
+      - name: Final source and binary evidence
         run: |
-          just clippy -p codex-core -p codex-app-server -p codex-model-provider -p codex-model-provider-info -p codex-models-manager -p codex-api *>&1 | Tee-Object rescue-evidence/clippy.log
-          if ($LASTEXITCODE -ne 0) { throw 'Scoped lint failed' }
           # Do not silently ship an executable built from different source.
           git diff HEAD --binary --output=rescue-evidence/cloud-final.patch
           git status --short | Set-Content rescue-evidence/source-status.txt -Encoding utf8
