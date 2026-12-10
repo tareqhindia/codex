@@ -1,3 +1,246 @@
+diff --git a/.github/workflows/rescue-windows.yml b/.github/workflows/rescue-windows.yml
+new file mode 100644
+index 0000000..20281a0
+--- /dev/null
++++ b/.github/workflows/rescue-windows.yml
+@@ -0,0 +1,237 @@
++name: Rescue Windows - combined candidate
++
++on:
++  push:
++    branches: ['rescue/combined-926-*']
++    paths: ['rescue/combined.patch', '.github/workflows/rescue-windows.yml']
++  workflow_dispatch:
++
++permissions:
++  contents: read
++
++concurrency:
++  group: rescue-windows-${{ github.ref }}
++  cancel-in-progress: false
++
++jobs:
++  build-and-test:
++    if: github.repository == 'tareqhindia/codex' && github.event.repository.private == false
++    runs-on: windows-2025
++    timeout-minutes: 350
++    env:
++      CARGO_BUILD_JOBS: '1'
++      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
++      CARGO_INCREMENTAL: '0'
++      CARGO_PROFILE_DEV_DEBUG: '0'
++      CARGO_PROFILE_TEST_DEBUG: '0'
++      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
++      CARGO_PROFILE_DEV_SPLIT_DEBUGINFO: 'off'
++      CARGO_PROFILE_TEST_SPLIT_DEBUGINFO: 'off'
++      LIBSQLITE3_FLAGS: SQLITE_DISABLE_INTRINSIC
++    defaults:
++      run:
++        shell: pwsh
++    steps:
++      - name: Enable long paths on the hosted runner only
++        run: |
++          git config --global core.longpaths true
++          git config --global core.autocrlf false
++
++      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
++        with:
++          persist-credentials: false
++
++      - name: Preserve candidate patch before checking out the pinned source
++        run: |
++          $ErrorActionPreference = 'Stop'
++          $candidatePatch = Join-Path $env:RUNNER_TEMP 'combined.patch'
++          Copy-Item -LiteralPath rescue/combined.patch -Destination $candidatePatch
++          $hash = (Get-FileHash -LiteralPath $candidatePatch -Algorithm SHA256).Hash.ToLowerInvariant()
++          "RESCUE_PATCH=$candidatePatch" >> $env:GITHUB_ENV
++          "RESCUE_PATCH_SHA256=$hash" >> $env:GITHUB_ENV
++          "RESCUE_BUNDLE_COMMIT=$env:GITHUB_SHA" >> $env:GITHUB_ENV
++
++      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
++        with:
++          ref: 926c1d1cd477e777109a91e126f10abc5dc0e1a4
++          persist-credentials: false
++
++      - name: Apply candidate and configure short isolated build paths
++        run: |
++          $ErrorActionPreference = 'Stop'
++          if ((git rev-parse HEAD) -ne '926c1d1cd477e777109a91e126f10abc5dc0e1a4') { throw 'Wrong base commit' }
++          git apply --check -- $env:RESCUE_PATCH
++          if ($LASTEXITCODE -ne 0) { throw 'Candidate patch does not match pinned source' }
++          git apply --index -- $env:RESCUE_PATCH
++          if ($LASTEXITCODE -ne 0) { throw 'Candidate patch failed' }
++          $volume = Get-PSDrive -PSProvider FileSystem | Sort-Object Free -Descending | Select-Object -First 1
++          if ($volume.Free -lt 20GB) { throw 'Build requires at least 20 GiB free on one hosted-runner volume' }
++          $buildRoot = Join-Path $volume.Root 'codex-rescue-ci'
++          $target = Join-Path $buildRoot 't'
++          $temp = Join-Path $buildRoot 'tmp'
++          New-Item -ItemType Directory -Force -Path $target,$temp,rescue-evidence | Out-Null
++          "CARGO_TARGET_DIR=$target" >> $env:GITHUB_ENV
++          "TEMP=$temp" >> $env:GITHUB_ENV
++          "TMP=$temp" >> $env:GITHUB_ENV
++          @{
++            base = (git rev-parse HEAD)
++            bundle = $env:RESCUE_BUNDLE_COMMIT
++            patchSha256 = $env:RESCUE_PATCH_SHA256
++            runner = $env:RUNNER_NAME
++            target = $target
++            buildJobs = 1
++            incremental = 0
++            liveProvidersTested = $false
++            desktopUiTested = $false
++          } | ConvertTo-Json | Set-Content rescue-evidence/identity.json -Encoding utf8
++          git diff HEAD --binary --output=rescue-evidence/input-source.patch
++          git diff --check
++          if ($LASTEXITCODE -ne 0) { throw 'Patch whitespace check failed' }
++          $monitorScript = @'
++          param([string]$Evidence, [string]$BuildRoot)
++          while (-not (Test-Path -LiteralPath (Join-Path $Evidence 'stop-monitor'))) {
++            $os = Get-CimInstance Win32_OperatingSystem
++            $drive = Get-PSDrive -PSProvider FileSystem | Where-Object { $BuildRoot.StartsWith($_.Root) } | Select-Object -First 1
++            [ordered]@{
++              utc = [DateTime]::UtcNow.ToString('o')
++              freeRamBytes = [int64]$os.FreePhysicalMemory * 1024
++              freeVirtualBytes = [int64]$os.FreeVirtualMemory * 1024
++              freeDiskBytes = [int64]$drive.Free
++              rustProcesses = @(Get-Process rustc,cargo,link,lld-link -ErrorAction SilentlyContinue | ForEach-Object {
++                @{ name = $_.ProcessName; workingSetBytes = $_.WorkingSet64 }
++              })
++            } | ConvertTo-Json -Depth 4 -Compress | Add-Content (Join-Path $Evidence 'resources.jsonl') -Encoding utf8
++            Start-Sleep -Seconds 15
++          }
++          '@
++          $monitorPath = Join-Path $env:RUNNER_TEMP 'rescue-monitor.ps1'
++          $monitorScript | Set-Content -LiteralPath $monitorPath -Encoding utf8
++          $evidence = (Resolve-Path rescue-evidence).Path
++          $arguments = @('-NoProfile','-File', ('"' + $monitorPath + '"'), '-Evidence', ('"' + $evidence + '"'), '-BuildRoot', ('"' + $buildRoot + '"'))
++          Start-Process pwsh -ArgumentList $arguments -WindowStyle Hidden | Out-Null
++
++      - name: Restore build dependencies from this experimental branch
++        id: rescue-cache
++        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7
++        with:
++          path: |
++            ${{ env.CARGO_TARGET_DIR }}
++            ~/.cargo/registry/index
++            ~/.cargo/registry/cache
++            ~/.cargo/git/db
++          key: rescue-msvc-195-nodebug-${{ hashFiles('codex-rs/Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
++          restore-keys: |
++            rescue-msvc-195-nodebug-${{ hashFiles('codex-rs/Cargo.lock') }}-
++
++      - uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582 # 1.95.0
++        with:
++          targets: x86_64-pc-windows-msvc
++          components: rustfmt, clippy
++
++      - uses: facebook/install-dotslash@1e4e7b3e07eaca387acb98f1d4720e0bee8dbb6a # v2
++      - uses: taiki-e/install-action@44c6d64aa62cd779e873306675c7a58e86d6d532 # v2.62.49
++        with:
++          tool: just@1.51.0,cargo-nextest,uv
++
++      - uses: ./.github/actions/setup-rusty-v8
++        with:
++          target: x86_64-pc-windows-msvc
++      - uses: ./.github/actions/setup-msvc-env
++        with:
++          target: x86_64-pc-windows-msvc
++
++      - name: Format and regenerate config schema on the server
++        run: |
++          just fmt *>&1 | Tee-Object rescue-evidence/format.log
++          if ($LASTEXITCODE -ne 0) { throw 'Formatting failed' }
++          just write-config-schema *>&1 | Tee-Object rescue-evidence/schema.log
++          if ($LASTEXITCODE -ne 0) { throw 'Config schema generation failed' }
++          @'
++
++          [[profile.local.overrides]]
++          filter = 'test(turn_guard_) | test(provider_selection_)'
++          slow-timeout = { period = "60s", terminate-after = 10 }
++          retries = 0
++          '@ | Add-Content codex-rs/.config/nextest.toml
++
++      - name: Scoped lint fixes before testing and building
++        run: |
++          just fix --allow-staged -p codex-core -p codex-app-server -p codex-model-provider -p codex-model-provider-info -p codex-models-manager -p codex-api *>&1 | Tee-Object rescue-evidence/clippy-fix.log
++          if ($LASTEXITCODE -ne 0) { throw 'Scoped lint fixes failed' }
++
++      - name: Combined fix tests - synthetic requests only
++        run: |
++          just test -p codex-core -p codex-app-server -p codex-model-provider-info -p codex-model-provider -p codex-models-manager -p codex-api --test-threads 1 -E 'test(turn_guard_) | test(provider_selection_) | test(provider_context_percent_)' *>&1 | Tee-Object rescue-evidence/combined-tests.log
++          if ($LASTEXITCODE -ne 0) { throw 'Combined fix tests failed' }
++
++      - name: Compact, portability and Retry regressions
++        run: |
++          just test -p codex-core -p codex-app-server -p codex-model-provider-info -p codex-model-provider -p codex-models-manager -p codex-api --test-threads 1 -E 'test(compact) | test(portability) | test(retry) | test(reconnect) | test(thread_settings_update)' *>&1 | Tee-Object rescue-evidence/regressions.log
++          if ($LASTEXITCODE -ne 0) { throw 'Regression tests failed' }
++
++      - name: Build one Windows Release candidate using the same dependency cache
++        working-directory: codex-rs
++        run: |
++          cargo build --locked --release --target x86_64-pc-windows-msvc --bin codex --bin codex-app-server --bin codex-code-mode-host --bin codex-command-runner --bin codex-windows-sandbox-setup --timings *>&1 | Tee-Object ../rescue-evidence/build.log
++          if ($LASTEXITCODE -ne 0) { throw 'Windows build failed' }
++          & "$env:CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/codex.exe" --version *>&1 | Tee-Object ../rescue-evidence/version.log
++          if ($LASTEXITCODE -ne 0) { throw 'Candidate cannot start' }
++
++      - name: Scoped lint validation and final source evidence
++        run: |
++          just clippy -p codex-core -p codex-app-server -p codex-model-provider -p codex-model-provider-info -p codex-models-manager -p codex-api *>&1 | Tee-Object rescue-evidence/clippy.log
++          if ($LASTEXITCODE -ne 0) { throw 'Scoped lint failed' }
++          # Do not silently ship an executable built from different source.
++          git diff HEAD --binary --output=rescue-evidence/cloud-final.patch
++          git status --short | Set-Content rescue-evidence/source-status.txt -Encoding utf8
++          Get-FileHash rescue-evidence/cloud-final.patch -Algorithm SHA256 | Select-Object Hash | ConvertTo-Json | Set-Content rescue-evidence/source-hash.json -Encoding utf8
++          Get-FileHash -Algorithm SHA256 -Path "$env:CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/*.exe" | Select-Object Path,Hash | ConvertTo-Json | Set-Content rescue-evidence/binaries.json -Encoding utf8
++          'CLOUD_GATE=passed_synthetic_only' >> $env:GITHUB_ENV
++
++      - name: Preserve final source and resources even after compilation fails
++        if: always()
++        run: |
++          if (Test-Path rescue-evidence) {
++            git diff HEAD --binary --output=rescue-evidence/cloud-final.patch
++            git status --short | Set-Content rescue-evidence/source-status.txt -Encoding utf8
++            Get-FileHash rescue-evidence/cloud-final.patch -Algorithm SHA256 | Select-Object Hash | ConvertTo-Json | Set-Content rescue-evidence/source-hash.json -Encoding utf8
++          }
++
++      - name: Save compiled dependencies even after a failed test
++        if: always() && steps.rescue-cache.outcome == 'success'
++        uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7
++        with:
++          path: |
++            ${{ env.CARGO_TARGET_DIR }}
++            ~/.cargo/registry/index
++            ~/.cargo/registry/cache
++            ~/.cargo/git/db
++          key: ${{ steps.rescue-cache.outputs.cache-primary-key }}
++
++      - name: Stop resource recorder
++        if: always()
++        run: |
++          if (Test-Path rescue-evidence) { New-Item -ItemType File -Force rescue-evidence/stop-monitor | Out-Null }
++
++      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
++        if: always()
++        with:
++          name: rescue-evidence-${{ github.run_id }}-${{ github.run_attempt }}
++          path: |
++            rescue-evidence/
++            ${{ env.CARGO_TARGET_DIR }}/nextest/**/junit.xml
++          retention-days: 7
++          if-no-files-found: warn
++
++      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
++        if: success() && env.CLOUD_GATE == 'passed_synthetic_only'
++        with:
++          name: rescue-windows-candidate-${{ github.run_id }}-${{ github.run_attempt }}
++          path: |
++            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/codex.exe
++            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/codex-app-server.exe
++            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/codex-code-mode-host.exe
++            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/codex-command-runner.exe
++            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/codex-windows-sandbox-setup.exe
++          retention-days: 7
++          if-no-files-found: error
 diff --git a/codex-rs/app-server/src/message_processor.rs b/codex-rs/app-server/src/message_processor.rs
 index e838e57..e04a422 100644
 --- a/codex-rs/app-server/src/message_processor.rs
@@ -116,7 +359,7 @@ index e838e57..e04a422 100644
                      .await
              }
 diff --git a/codex-rs/app-server/src/models.rs b/codex-rs/app-server/src/models.rs
-index 1063e64..107ca04 100644
+index 1063e64..7537d2f 100644
 --- a/codex-rs/app-server/src/models.rs
 +++ b/codex-rs/app-server/src/models.rs
 @@ -24,7 +24,7 @@ pub async fn supported_models(
@@ -128,7 +371,7 @@ index 1063e64..107ca04 100644
      Model {
          id: preset.id.to_string(),
          model: preset.model.to_string(),
-@@ -66,6 +66,20 @@ fn model_from_preset(preset: ModelPreset) -> Model {
+@@ -66,6 +66,30 @@ fn model_from_preset(preset: ModelPreset) -> Model {
      }
  }
  
@@ -138,12 +381,22 @@ index 1063e64..107ca04 100644
 +pub(crate) fn provider_model_from_preset(provider_id: &str, preset: ModelPreset) -> Model {
 +    let mut model = model_from_preset(preset);
 +    let native_model = model.model.clone();
-+    let qualified = format!("codex-provider:{provider_id}:{native_model}");
++    let qualified = provider_model_selector(provider_id, &native_model);
++    if let Some(upgrade) = model.upgrade.as_mut() {
++        *upgrade = provider_model_selector(provider_id, upgrade);
++    }
++    if let Some(upgrade_info) = model.upgrade_info.as_mut() {
++        upgrade_info.model = provider_model_selector(provider_id, &upgrade_info.model);
++    }
 +    model.id = qualified.clone();
 +    model.model = qualified;
 +    model.display_name = format!("{} / {native_model}", model.display_name);
 +    model.is_default = false;
 +    model
++}
++
++pub(crate) fn provider_model_selector(provider_id: &str, model_id: &str) -> String {
++    format!("codex-provider:{provider_id}:{model_id}")
 +}
 +
  fn reasoning_efforts_from_preset(
@@ -170,7 +423,7 @@ index 4b22aca..eb5874d 100644
  mod search;
  mod thread_enrichment;
 diff --git a/codex-rs/app-server/src/request_processors/catalog_processor.rs b/codex-rs/app-server/src/request_processors/catalog_processor.rs
-index 0b2178e..0a640de 100644
+index 0b2178e..047d200 100644
 --- a/codex-rs/app-server/src/request_processors/catalog_processor.rs
 +++ b/codex-rs/app-server/src/request_processors/catalog_processor.rs
 @@ -1,6 +1,7 @@
@@ -197,25 +450,84 @@ index 0b2178e..0a640de 100644
          params: ModelListParams,
      ) -> Result<ModelListResponse, JSONRPCErrorError> {
          let ModelListParams {
-@@ -250,12 +253,39 @@ impl CatalogRequestProcessor {
+@@ -250,12 +253,94 @@ impl CatalogRequestProcessor {
              cursor,
              include_hidden,
          } = params;
 -        let models = supported_models(
-+        let mut models = supported_models(
-             thread_manager,
-             include_hidden.unwrap_or(false),
+-            thread_manager,
+-            include_hidden.unwrap_or(false),
 -            http_client_factory,
-+            http_client_factory.clone(),
-         )
-         .await;
-+        let external = config
+-        )
+-        .await;
++        // Built-in backends must retain their original catalog/auth behavior.
++        // Merely having them in the merged config is not an instruction to
++        // contact local OSS servers or AWS during the Desktop model picker.
++        let builtins = codex_model_provider_info::built_in_model_providers(None);
++        let has_external = config
++            .model_providers
++            .keys()
++            .any(|provider_id| !builtins.contains_key(provider_id))
++            || config.model_provider_id != "openai";
++        let mut models = if !has_external || config.model_provider_id == "openai" {
++            supported_models(
++                Arc::clone(&thread_manager),
++                include_hidden.unwrap_or(false),
++                http_client_factory.clone(),
++            )
++            .await
++        } else {
++            let official = create_model_provider(
++                config.model_providers["openai"].clone(),
++                Some(thread_manager.auth_manager()),
++            );
++            official
++                .models_manager(
++                    config.codex_home.to_path_buf(),
++                    /*config_model_catalog*/ None,
++                )
++                .list_models(RefreshStrategy::OnlineIfUncached, http_client_factory.clone())
++                .await
++                .into_iter()
++                .filter(|preset| include_hidden.unwrap_or(false) || preset.show_in_picker)
++                .map(crate::models::model_from_preset)
++                .collect()
++        };
++        if has_external {
++            // Qualify the native entries only in the mixed picker. Otherwise
++            // selecting an OpenAI model while an external provider is active
++            // would change the model but retain that external transport/auth.
++            for model in &mut models {
++                if let Some(upgrade) = model.upgrade.as_mut() {
++                    *upgrade = crate::models::provider_model_selector("openai", upgrade);
++                }
++                if let Some(upgrade_info) = model.upgrade_info.as_mut() {
++                    upgrade_info.model =
++                        crate::models::provider_model_selector("openai", &upgrade_info.model);
++                }
++                model.id = crate::models::provider_model_selector("openai", &model.model);
++                model.model = model.id.clone();
++            }
++        }
++        let mut external_providers = config
 +            .model_providers
 +            .iter()
-+            .filter(|(provider_id, _)| provider_id.as_str() != "openai")
++            .filter(|(provider_id, _)| !builtins.contains_key(*provider_id))
++            .map(|(provider_id, provider_info)| (provider_id.clone(), provider_info.clone()))
++            .collect::<Vec<_>>();
++        // Built-in backends remain opt-in. If one is the active provider, list
++        // it through its normal endpoint; do not probe local/AWS backends just
++        // because their definitions are present in the merged config.
++        if config.model_provider_id != "openai"
++            && builtins.contains_key(&config.model_provider_id)
++            && let Some(provider_info) = config.model_providers.get(&config.model_provider_id)
++        {
++            external_providers.push((config.model_provider_id.clone(), provider_info.clone()));
++        }
++        let external = external_providers
++            .into_iter()
 +            .map(|(provider_id, provider_info)| {
-+                let provider_id = provider_id.clone();
-+                let provider = create_model_provider(provider_info.clone(), None);
++                let provider = create_model_provider(provider_info, None);
 +                let codex_home = config.codex_home.to_path_buf();
 +                let http_client_factory = http_client_factory.clone();
 +                async move {
@@ -320,10 +632,10 @@ index 0000000..4be8632
 +mod tests;
 diff --git a/codex-rs/app-server/src/request_processors/provider_selection_tests.rs b/codex-rs/app-server/src/request_processors/provider_selection_tests.rs
 new file mode 100644
-index 0000000..092cc62
+index 0000000..fbe204f
 --- /dev/null
 +++ b/codex-rs/app-server/src/request_processors/provider_selection_tests.rs
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,51 @@
 +use super::*;
 +use pretty_assertions::assert_eq;
 +
@@ -360,6 +672,18 @@ index 0000000..092cc62
 +    assert_eq!(
 +        normalize(&mut model, &mut mode).unwrap(),
 +        Some(("agentrouter".into(), "gpt-test".into()))
++    );
++    assert_eq!(model.as_deref(), Some("gpt-test"));
++}
++
++#[test]
++fn provider_selection_normalizes_openai_return_from_mixed_catalog() {
++    let mut model = Some("codex-provider:openai:gpt-test".to_owned());
++    let mut mode = None;
++
++    assert_eq!(
++        normalize(&mut model, &mut mode).unwrap(),
++        Some(("openai".into(), "gpt-test".into()))
 +    );
 +    assert_eq!(model.as_deref(), Some("gpt-test"));
 +}
@@ -549,14 +873,15 @@ index fe4bec3..4da8cf3 100644
          ensure_direct_input_allowed(thread.as_ref()).await?;
          self.submit_core_op(request_id, thread.as_ref(), Op::Compact)
 diff --git a/codex-rs/app-server/src/request_processors/thread_processor_tests.rs b/codex-rs/app-server/src/request_processors/thread_processor_tests.rs
-index 09b54eb..b65e5c4 100644
+index 09b54eb..0663740 100644
 --- a/codex-rs/app-server/src/request_processors/thread_processor_tests.rs
 +++ b/codex-rs/app-server/src/request_processors/thread_processor_tests.rs
-@@ -591,6 +591,8 @@ mod thread_processor_behavior_tests {
+@@ -591,6 +591,9 @@ mod thread_processor_behavior_tests {
      async fn derive_config_from_params_uses_session_thread_config_model_provider() -> Result<()> {
          let temp_dir = TempDir::new()?;
          let session_provider = ModelProviderInfo {
 +            auto_compact_request_interval: None,
++            auto_compact_context_percent: None,
 +            picker_models: Vec::new(),
              name: "session".to_string(),
              base_url: Some("http://127.0.0.1:8061/api/codex".to_string()),
@@ -610,42 +935,45 @@ index aec4870..6593e87 100644
              self.load_thread(&params.thread_id)
                  .await
 diff --git a/codex-rs/app-server/src/turn_cost_worker_tests.rs b/codex-rs/app-server/src/turn_cost_worker_tests.rs
-index c1b6269..21a5b9a 100644
+index c1b6269..923222f 100644
 --- a/codex-rs/app-server/src/turn_cost_worker_tests.rs
 +++ b/codex-rs/app-server/src/turn_cost_worker_tests.rs
-@@ -68,6 +68,8 @@ async fn handle_observes_only_matching_model_provider() {
+@@ -68,6 +68,9 @@ async fn handle_observes_only_matching_model_provider() {
          .await
          .expect("test config");
      let model_provider = ModelProviderInfo {
 +        auto_compact_request_interval: None,
++        auto_compact_context_percent: None,
 +        picker_models: Vec::new(),
          name: "provider-a".to_string(),
          base_url: Some("https://provider-a.example/v1".to_string()),
          ..Default::default()
-@@ -192,6 +194,8 @@ async fn custom_provider_auth_failure_retries_without_auth_changes() {
+@@ -192,6 +195,9 @@ async fn custom_provider_auth_failure_retries_without_auth_changes() {
          .await
          .expect("test config");
      config.model_provider = ModelProviderInfo {
 +        auto_compact_request_interval: None,
++        auto_compact_context_percent: None,
 +        picker_models: Vec::new(),
          name: "custom-provider".to_string(),
          base_url: Some(server.uri()),
          requires_openai_auth: true,
-@@ -240,6 +244,8 @@ async fn custom_provider_does_not_send_chatgpt_auth_for_turn_costs() {
+@@ -240,6 +246,9 @@ async fn custom_provider_does_not_send_chatgpt_auth_for_turn_costs() {
          .await
          .expect("test config");
      config.model_provider = ModelProviderInfo {
 +        auto_compact_request_interval: None,
++        auto_compact_context_percent: None,
 +        picker_models: Vec::new(),
          name: "custom-provider".to_string(),
          base_url: Some(server.uri()),
          requires_openai_auth: true,
 diff --git a/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs b/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs
 new file mode 100644
-index 0000000..8143335
+index 0000000..bc5e548
 --- /dev/null
 +++ b/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs
-@@ -0,0 +1,476 @@
+@@ -0,0 +1,527 @@
 +use super::*;
 +use codex_app_server_protocol::ModelListResponse;
 +use codex_app_server_protocol::ThreadCompactStartParams;
@@ -693,12 +1021,12 @@ index 0000000..8143335
 +
 +async fn fixture_server(label: &str) -> wiremock::MockServer {
 +    let server = responses::start_mock_server().await;
-+    Mock::given(method("GET"))
-+        .and(path("/v1/models"))
-+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
++    // Parse the rich fixture at runtime instead of expanding one deeply
++    // recursive json! macro for all native ModelInfo fields.
++    let mut catalog: Value = serde_json::from_str(r#"{
 +            "models": [{
 +                "slug": "mock-model",
-+                "display_name": format!("{label} model"),
++                "display_name": "fixture model",
 +                "description": "fixture model",
 +                "default_reasoning_level": null,
 +                "supported_reasoning_levels": [],
@@ -740,7 +1068,15 @@ index 0000000..8143335
 +                "multi_agent_version": null,
 +                "multi_agent_reasoning_effort": null
 +            }]
-+        })))
++        }"#)
++        .expect("valid rich model catalog fixture");
++    catalog["models"][0]["display_name"] = json!(format!("{label} model"));
++    if label == "future" {
++        catalog = json!({"data": [{"id": "future-model-only"}]});
++    }
++    Mock::given(method("GET"))
++        .and(path("/v1/models"))
++        .respond_with(ResponseTemplate::new(200).set_body_json(catalog))
 +        .mount(&server)
 +        .await;
 +    Mock::given(method("POST"))
@@ -801,6 +1137,7 @@ index 0000000..8143335
 +
 +#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 +async fn provider_selection_same_thread_round_trips_compact_and_restart() -> Result<()> {
++    let official = fixture_server("openai").await;
 +    let xingchi = fixture_server("xingchi").await;
 +    let omniai = fixture_server("omniai").await;
 +    let agentrouter = fixture_server("agentrouter").await;
@@ -820,13 +1157,14 @@ index 0000000..8143335
 +    MockResponsesConfig::new(&xingchi.uri())
 +        .with_model_provider("xingchi")
 +        .with_provider_name("xingchi")
-+        .with_root_config("compact_prompt = 'compact'\nmodel_auto_compact_token_limit = 10000000")
++        .with_root_config(&format!("compact_prompt = 'compact'\nmodel_auto_compact_token_limit = 10000000\nopenai_base_url = '{}/v1'", official.uri()))
 +        .with_provider_config("experimental_bearer_token = 'fixture-xingchi'")
 +        .with_extra_config(&extra).write(codex_home.path())?;
 +    write_models_cache(codex_home.path())?;
 +    let config_before = std::fs::read(codex_home.path().join("config.toml"))?;
 +    let mut mcp = TestAppServer::builder()
 +        .with_codex_home(codex_home.path())
++        .with_env_overrides(&[("OPENAI_API_KEY", Some("fixture-openai"))])
 +        .build_initialized_with_timeout(WAIT)
 +        .await?;
 +    let thread = start_thread(&mut mcp).await?.thread;
@@ -857,13 +1195,27 @@ index 0000000..8143335
 +    assert!(models
 +        .data
 +        .iter()
-+        .any(|model| model.model == "codex-provider:future-provider:mock-model"));
++        .any(|model| model.model == "codex-provider:future-provider:future-model-only"));
++    let official_selector = models
++        .data
++        .iter()
++        .find(|model| model.model.starts_with("codex-provider:openai:"))
++        .expect("native OpenAI picker entry")
++        .model.clone();
++    let official_model = official_selector
++        .strip_prefix("codex-provider:openai:")
++        .expect("native model selector");
 +    for _ in 0..3 {
-+        for provider in ["omniai", "agentrouter", "xingchi"] {
++        for (provider, native_model) in [
++            ("omniai", "mock-model"),
++            ("agentrouter", "mock-model"),
++            ("future-provider", "future-model-only"),
++            ("xingchi", "mock-model"),
++        ] {
 +            let id = mcp
 +                .send_thread_settings_update_request(ThreadSettingsUpdateParams {
 +                    thread_id: thread.id.clone(),
-+                    model: Some(format!("codex-provider:{provider}:mock-model")),
++                    model: Some(format!("codex-provider:{provider}:{native_model}")),
 +                    ..Default::default()
 +                })
 +                .await?;
@@ -887,6 +1239,27 @@ index 0000000..8143335
 +                "transcript must survive compaction"
 +            );
 +        }
++        // Use the exact selector returned by the Desktop model/list API to
++        // return to native OpenAI, rather than hand-constructing an alias.
++        let id = mcp
++            .send_thread_settings_update_request(ThreadSettingsUpdateParams {
++                thread_id: thread.id.clone(),
++                model: Some(official_selector.clone()),
++                ..Default::default()
++            })
++            .await?;
++        let _: ThreadSettingsUpdateResponse = timeout(WAIT, mcp.read_response(id)).await??;
++        start_text_turn(&mut mcp, thread.id.clone()).await?;
++        completed(&mut mcp).await?;
++        let id = mcp
++            .send_thread_read_request(ThreadReadParams {
++                thread_id: thread.id.clone(),
++                include_turns: true,
++            })
++            .await?;
++        let read: ThreadReadResponse = timeout(WAIT, mcp.read_response(id)).await??;
++        assert_eq!(read.thread.id, thread.id);
++        assert_eq!(read.thread.model_provider, "openai");
 +    }
 +    // Restart while a different provider is active, rather than returning to
 +    // the process default first.
@@ -904,6 +1277,7 @@ index 0000000..8143335
 +    drop(mcp);
 +    let mut restarted = TestAppServer::builder()
 +        .with_codex_home(codex_home.path())
++        .with_env_overrides(&[("OPENAI_API_KEY", Some("fixture-openai"))])
 +        .build_initialized_with_timeout(WAIT)
 +        .await?;
 +    let id = restarted
@@ -917,20 +1291,25 @@ index 0000000..8143335
 +    assert_eq!(resumed.thread.model_provider, "agentrouter");
 +    start_text_turn(&mut restarted, thread.id.clone()).await?;
 +    completed(&mut restarted).await?;
-+    for (provider, server) in [
-+        ("xingchi", &xingchi),
-+        ("omniai", &omniai),
-+        ("agentrouter", &agentrouter),
++    for (provider, native_model, server, minimum_requests) in [
++        ("xingchi", "mock-model", &xingchi, 6),
++        ("omniai", "mock-model", &omniai, 6),
++        ("agentrouter", "mock-model", &agentrouter, 6),
++        ("future-provider", "future-model-only", &future, 6),
++        ("openai", official_model, &official, 3),
 +    ] {
 +        let requests = server.received_requests().await.unwrap();
 +        let requests = requests
 +            .iter()
 +            .filter(|request| request.url.path() == "/v1/responses")
 +            .collect::<Vec<_>>();
-+        assert!(requests.len() >= 6);
++        assert!(
++            requests.len() >= minimum_requests,
++            "missing requests at {provider}"
++        );
 +        for request in requests {
 +            let body: Value = request.body_json()?;
-+            assert_eq!(body["model"], "mock-model");
++            assert_eq!(body["model"], native_model);
 +            let metadata: Value = serde_json::from_str(
 +                body["client_metadata"]["x-codex-turn-metadata"]
 +                    .as_str()
@@ -1135,6 +1514,228 @@ index dee123f..f33681c 100644
  
  const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
  
+diff --git a/codex-rs/codex-api/src/endpoint/external_models_tests.rs b/codex-rs/codex-api/src/endpoint/external_models_tests.rs
+new file mode 100644
+index 0000000..bab8078
+--- /dev/null
++++ b/codex-rs/codex-api/src/endpoint/external_models_tests.rs
+@@ -0,0 +1,109 @@
++use super::*;
++use crate::auth::AuthProvider;
++use crate::provider::RetryConfig;
++use codex_client::Request;
++use codex_client::Response;
++use codex_client::StreamResponse;
++use codex_client::TransportError;
++use http::StatusCode;
++use pretty_assertions::assert_eq;
++use serde_json::json;
++use std::sync::Mutex;
++use std::time::Duration;
++
++#[derive(Clone)]
++struct CatalogTransport {
++    requests: Arc<Mutex<Vec<Request>>>,
++    body: serde_json::Value,
++}
++
++impl HttpTransport for CatalogTransport {
++    async fn execute(&self, request: Request) -> Result<Response, TransportError> {
++        self.requests.lock().expect("request lock").push(request);
++        let mut headers = HeaderMap::new();
++        headers.insert(ETAG, http::HeaderValue::from_static("catalog-v1"));
++        Ok(Response {
++            status: StatusCode::OK,
++            headers,
++            body: serde_json::to_vec(&self.body).expect("catalog JSON").into(),
++        })
++    }
++
++    async fn stream(&self, _request: Request) -> Result<StreamResponse, TransportError> {
++        Err(TransportError::Build("unexpected stream".to_string()))
++    }
++}
++
++struct CatalogAuth;
++
++impl AuthProvider for CatalogAuth {
++    fn add_auth_headers(&self, headers: &mut HeaderMap) {
++        headers.insert(http::header::AUTHORIZATION, http::HeaderValue::from_static("Bearer fixture-key"));
++    }
++}
++
++fn fixture_model(id: String) -> ModelInfo {
++    serde_json::from_value(json!({
++        "slug": id, "display_name": id, "description": null,
++        "supported_reasoning_levels": [], "shell_type": "shell_command",
++        "visibility": "list", "supported_in_api": true, "priority": 0,
++        "availability_nux": null, "upgrade": null, "support_verbosity": false,
++        "default_verbosity": null, "apply_patch_tool_type": null,
++        "truncation_policy": { "mode": "bytes", "limit": 10000 },
++        "experimental_supported_tools": []
++    })).expect("minimal rich model fixture")
++}
++
++fn client(body: serde_json::Value) -> (ModelsClient<CatalogTransport>, Arc<Mutex<Vec<Request>>>) {
++    let requests = Arc::new(Mutex::new(Vec::new()));
++    let transport = CatalogTransport { requests: requests.clone(), body };
++    let provider = Provider {
++        name: "unregistered-provider".to_string(),
++        base_url: "https://fixture.invalid/v1".to_string(),
++        query_params: None,
++        headers: HeaderMap::new(),
++        retry: RetryConfig {
++            max_attempts: 1, base_delay: Duration::from_millis(1),
++            retry_429: false, retry_5xx: false, retry_transport: false,
++        },
++        stream_idle_timeout: Duration::from_secs(1),
++    };
++    (ModelsClient::new(transport, provider, Arc::new(CatalogAuth)), requests)
++}
++
++#[tokio::test]
++async fn provider_selection_external_standard_catalog_preserves_ids_auth_and_etag() {
++    let (client, requests) = client(json!({ "object": "list", "data": [
++        { "id": "new-family/opaque:model@v2", "object": "model" },
++        { "id": "added-later" }
++    ] }));
++    let url = "https://fixture.invalid/v1/models?tenant=fixture".to_string();
++    let (models, etag) = client.list_external_models(url.clone(), HeaderMap::new(), fixture_model)
++        .await.expect("standard catalog");
++    assert_eq!(models, vec![fixture_model("new-family/opaque:model@v2".to_string()), fixture_model("added-later".to_string())]);
++    assert_eq!(etag.as_deref(), Some("catalog-v1"));
++    let requests = requests.lock().expect("request lock");
++    assert_eq!(requests.len(), 1);
++    assert_eq!(requests[0].url, url);
++    assert_eq!(requests[0].headers.get(http::header::AUTHORIZATION).expect("auth"), "Bearer fixture-key");
++}
++
++#[tokio::test]
++async fn provider_selection_external_rich_catalog_keeps_advertised_metadata() {
++    let mut expected = fixture_model("rich-fixture".to_string());
++    expected.context_window = Some(123456);
++    let (client, _) = client(serde_json::to_value(ModelsResponse { models: vec![expected.clone()] }).expect("rich response"));
++    let (models, _) = client.list_external_models("https://fixture.invalid/models".to_string(), HeaderMap::new(), |_| panic!("rich metadata must not use fallback"))
++        .await.expect("rich catalog");
++    assert_eq!(models, vec![expected]);
++}
++
++#[tokio::test]
++async fn provider_selection_official_decoder_remains_strict_and_external_rejects_invalid_ids() {
++    let (client, _) = client(json!({"data": [{"id": "opaque-id"}]}));
++    assert!(client.list_models("https://fixture.invalid/models".to_string(), HeaderMap::new()).await.is_err());
++    for body in [json!({"data": [{"id": " "}]}), json!({"data": [{"id": 42}]}), json!({"error": "denied"})] {
++        let (client, _) = self::client(body);
++        assert!(client.list_external_models("https://fixture.invalid/models".to_string(), HeaderMap::new(), fixture_model).await.is_err());
++    }
++}
+diff --git a/codex-rs/codex-api/src/endpoint/models.rs b/codex-rs/codex-api/src/endpoint/models.rs
+index ecd50a0..97963b4 100644
+--- a/codex-rs/codex-api/src/endpoint/models.rs
++++ b/codex-rs/codex-api/src/endpoint/models.rs
+@@ -9,6 +9,7 @@ use codex_protocol::openai_models::ModelsResponse;
+ use http::HeaderMap;
+ use http::Method;
+ use http::header::ETAG;
++use serde::Deserialize;
+ use std::sync::Arc;
+ 
+ pub struct ModelsClient<T: HttpTransport> {
+@@ -48,18 +49,7 @@ impl<T: HttpTransport> ModelsClient<T> {
+         request_url: String,
+         extra_headers: HeaderMap,
+     ) -> Result<(Vec<ModelInfo>, Option<String>), ApiError> {
+-        let resp = self
+-            .session
+-            .execute_with(
+-                Method::GET,
+-                Self::path(),
+-                extra_headers,
+-                /*body*/ None,
+-                move |req| {
+-                    req.url.clone_from(&request_url);
+-                },
+-            )
+-            .await?;
++        let resp = self.fetch_models_response(request_url, extra_headers).await?;
+ 
+         let header_etag = resp
+             .headers
+@@ -77,8 +67,74 @@ impl<T: HttpTransport> ModelsClient<T> {
+ 
+         Ok((models, header_etag))
+     }
++
++    /// Reads a configured external provider's rich Codex or standard OpenAI model catalog.
++    /// The caller supplies native fallback metadata for entries that advertise only an ID.
++    /// Official discovery continues to use the strict `list_models` decoder.
++    pub async fn list_external_models(
++        &self,
++        request_url: String,
++        extra_headers: HeaderMap,
++        model_from_id: impl Fn(String) -> ModelInfo,
++    ) -> Result<(Vec<ModelInfo>, Option<String>), ApiError> {
++        let resp = self.fetch_models_response(request_url, extra_headers).await?;
++        let header_etag = resp
++            .headers
++            .get(ETAG)
++            .and_then(|value| value.to_str().ok())
++            .map(ToString::to_string);
++        let response: ExternalModelsResponse = serde_json::from_slice(&resp.body).map_err(|err| {
++            ApiError::Stream(format!("failed to decode external models response: {err}"))
++        })?;
++        let models = match response {
++            ExternalModelsResponse::Codex(ModelsResponse { models }) => models,
++            ExternalModelsResponse::OpenAi { data } => {
++                if data.iter().any(|model| model.id.trim().is_empty()) {
++                    return Err(ApiError::Stream(
++                        "external model catalog contains an empty ID".to_string(),
++                    ));
++                }
++                data.into_iter().map(|model| model_from_id(model.id)).collect()
++            }
++        };
++        Ok((models, header_etag))
++    }
++
++    async fn fetch_models_response(
++        &self,
++        request_url: String,
++        extra_headers: HeaderMap,
++    ) -> Result<codex_client::Response, ApiError> {
++        self.session
++            .execute_with(
++                Method::GET,
++                Self::path(),
++                extra_headers,
++                /*body*/ None,
++                move |req| {
++                    req.url.clone_from(&request_url);
++                },
++            )
++            .await
++    }
+ }
+ 
++#[derive(Deserialize)]
++#[serde(untagged)]
++enum ExternalModelsResponse {
++    Codex(ModelsResponse),
++    OpenAi { data: Vec<ExternalModelId> },
++}
++
++#[derive(Deserialize)]
++struct ExternalModelId {
++    id: String,
++}
++
++#[cfg(test)]
++#[path = "external_models_tests.rs"]
++mod external_models_tests;
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
 diff --git a/codex-rs/codex-api/src/error.rs b/codex-rs/codex-api/src/error.rs
 index d1d83cf..9d91f67 100644
 --- a/codex-rs/codex-api/src/error.rs
@@ -1194,40 +1795,87 @@ index abef246..2cbd464 100644
                      {
                          let message = error
 diff --git a/codex-rs/config/src/thread_config.rs b/codex-rs/config/src/thread_config.rs
-index 76d76fd..e9573eb 100644
+index 76d76fd..4851068 100644
 --- a/codex-rs/config/src/thread_config.rs
 +++ b/codex-rs/config/src/thread_config.rs
-@@ -296,6 +296,8 @@ mod tests {
+@@ -296,6 +296,9 @@ mod tests {
  
      fn test_provider(name: &str) -> ModelProviderInfo {
          ModelProviderInfo {
 +            auto_compact_request_interval: None,
++            auto_compact_context_percent: None,
 +            picker_models: Vec::new(),
              name: name.to_string(),
              base_url: Some("http://127.0.0.1:8061/api/codex".to_string()),
              env_key: None,
 diff --git a/codex-rs/config/src/thread_config/remote.rs b/codex-rs/config/src/thread_config/remote.rs
-index 8d5b8fe..98cb8eb 100644
+index 8d5b8fe..60d97bc 100644
 --- a/codex-rs/config/src/thread_config/remote.rs
 +++ b/codex-rs/config/src/thread_config/remote.rs
-@@ -171,6 +171,8 @@ fn model_provider_from_proto(
+@@ -171,6 +171,9 @@ fn model_provider_from_proto(
          }
      };
      let info = ModelProviderInfo {
 +        auto_compact_request_interval: None,
++        auto_compact_context_percent: None,
 +        picker_models: Vec::new(),
          name: provider.name,
          base_url: provider.base_url,
          env_key: provider.env_key,
-@@ -539,6 +541,8 @@ mod tests {
+@@ -539,6 +542,9 @@ mod tests {
  
      fn expected_provider() -> ModelProviderInfo {
          ModelProviderInfo {
 +            auto_compact_request_interval: None,
++            auto_compact_context_percent: None,
 +            picker_models: Vec::new(),
              name: "Local".to_string(),
              base_url: Some("http://127.0.0.1:8061/api/codex".to_string()),
              env_key: None,
+diff --git a/codex-rs/core/config.schema.json b/codex-rs/core/config.schema.json
+index 6f912f3..e71ce92 100644
+--- a/codex-rs/core/config.schema.json
++++ b/codex-rs/core/config.schema.json
+@@ -2204,6 +2204,18 @@
+       "additionalProperties": false,
+       "description": "Serializable representation of a provider definition.",
+       "properties": {
++        "auto_compact_context_percent": {
++          "description": "Optional external-provider context-window percentage at which to invoke Codex's existing token compaction path. It only applies when the selected model reports a context window; it is never used to guess one.",
++          "maximum": 100.0,
++          "minimum": 1.0,
++          "type": "integer"
++        },
++        "auto_compact_request_interval": {
++          "description": "Optional conservative interval for standalone compaction, measured in sampling attempts rather than user turns. This is not a provider limit.",
++          "format": "uint64",
++          "minimum": 1.0,
++          "type": "integer"
++        },
+         "auth": {
+           "allOf": [
+             {
+@@ -2255,6 +2267,13 @@
+           "description": "Friendly display name.",
+           "type": "string"
+         },
++        "picker_models": {
++          "description": "Explicit upstream model IDs to expose as provider-qualified Desktop picker entries. Empty preserves the existing model list.",
++          "items": {
++            "type": "string"
++          },
++          "type": "array"
++        },
+         "query_params": {
+           "additionalProperties": {
+             "type": "string"
+@@ -6881,4 +6900,4 @@
+   },
+   "title": "ConfigToml",
+   "type": "object"
+-}
+\ No newline at end of file
++}
 diff --git a/codex-rs/core/src/codex_thread.rs b/codex-rs/core/src/codex_thread.rs
 index a2ec9fb..494db0f 100644
 --- a/codex-rs/core/src/codex_thread.rs
@@ -1246,7 +1894,7 @@ index a2ec9fb..494db0f 100644
          self.session.list_background_terminals().await
      }
 diff --git a/codex-rs/core/src/compact.rs b/codex-rs/core/src/compact.rs
-index c1a5f0b..616c762 100644
+index c1a5f0b..4e1854f 100644
 --- a/codex-rs/core/src/compact.rs
 +++ b/codex-rs/core/src/compact.rs
 @@ -69,6 +69,7 @@ const COMPACT_USER_MESSAGE_MAX_TOKENS: usize = 20_000;
@@ -1368,12 +2016,16 @@ index c1a5f0b..616c762 100644
      let compaction_response_id = loop {
          // Clone is required because of the loop
          let turn_input = history.clone().for_prompt_with_portability_boundary(
-@@ -335,6 +381,17 @@ async fn run_compact_task_inner_impl(
+@@ -335,6 +381,21 @@ async fn run_compact_task_inner_impl(
                  sess.send_event(&turn_context, event).await;
                  return Err(e);
              }
 +            Err(e)
-+                if crate::session::turn_guard::enabled(&turn_context.config.model_provider_id)
++                if crate::session::turn_guard::enabled(
++                    &turn_context.config.model_provider_id,
++                    turn_context.provider.info().is_openai(),
++                    turn_context.provider.info().auto_compact_request_interval.is_some(),
++                )
 +                    && crate::session::turn_guard::is_session_turn_limit(&e)
 +                    && (matches!(compaction_metadata.trigger(), CompactionTrigger::Auto)
 +                        || request_turn_id.is_some()) =>
@@ -1386,6 +2038,148 @@ index c1a5f0b..616c762 100644
              Err(e) => {
                  if retries < max_retries {
                      retries += 1;
+diff --git a/codex-rs/core/src/session/context_window.rs b/codex-rs/core/src/session/context_window.rs
+index 18ddccd..3d52f02 100644
+--- a/codex-rs/core/src/session/context_window.rs
++++ b/codex-rs/core/src/session/context_window.rs
+@@ -30,6 +30,7 @@ pub(crate) async fn context_window_token_status(
+         sess,
+         turn_context.config.as_ref(),
+         turn_context.model_info().as_ref(),
++        external_compact_percent(turn_context),
+     )
+     .await
+ }
+@@ -46,18 +47,44 @@ pub(crate) async fn context_window_token_status_for_model(
+         turn_context.use_model_token_budget_defaults,
+         model_info,
+     );
+-    context_window_token_status_with_config(sess, &config, model_info).await
++    context_window_token_status_with_config(
++        sess,
++        &config,
++        model_info,
++        external_compact_percent(turn_context),
++    )
++    .await
++}
++
++fn external_compact_percent(turn_context: &TurnContext) -> Option<u8> {
++    // Keep the official OpenAI behavior on its existing threshold path.
++    provider_compact_percent(
++        &turn_context.config.model_provider_id,
++        turn_context.provider.info().is_openai(),
++        turn_context.provider.info().auto_compact_context_percent,
++    )
++}
++
++fn provider_compact_percent(
++    provider_id: &str,
++    native_openai_provider: bool,
++    configured_percent: Option<u8>,
++) -> Option<u8> {
++    (!native_openai_provider && !provider_id.eq_ignore_ascii_case("openai"))
++        .then_some(configured_percent)
++        .flatten()
+ }
+ 
+ async fn context_window_token_status_with_config(
+     sess: &Session,
+     config: &Config,
+     model_info: &ModelInfo,
++    external_compact_percent: Option<u8>,
+ ) -> ContextWindowTokenStatus {
+     let active_context_tokens = sess.get_total_token_usage().await;
+ 
+     // Count either the full active context or only the tokens added after the initial prefix.
+-    let (auto_compact_scope_tokens, auto_compact_scope_limit, auto_compact_window_prefill_tokens) =
++    let (auto_compact_scope_tokens, mut auto_compact_scope_limit, auto_compact_window_prefill_tokens) =
+         match config.model_auto_compact_token_limit_scope {
+             AutoCompactTokenLimitScope::Total => (
+                 active_context_tokens,
+@@ -79,6 +106,14 @@ async fn context_window_token_status_with_config(
+             }
+         };
+ 
++    if config.model_auto_compact_token_limit_scope == AutoCompactTokenLimitScope::Total {
++        auto_compact_scope_limit = compact_limit_at_provider_percent(
++            auto_compact_scope_limit,
++            model_info.resolved_context_window(),
++            external_compact_percent,
++        );
++    }
++
+     // The model's full context window is a hard cap, independent of the auto-compaction scope.
+     let full_context_window_limit = model_info.resolved_context_window().map(|context_window| {
+         context_window.saturating_mul(model_info.effective_context_window_percent) / 100
+@@ -119,3 +154,19 @@ async fn context_window_token_status_with_config(
+         token_limit_reached,
+     }
+ }
++
++fn compact_limit_at_provider_percent(
++    existing_limit: Option<i64>,
++    context_window: Option<i64>,
++    percent: Option<u8>,
++) -> Option<i64> {
++    let (Some(context_window), Some(percent)) = (context_window, percent) else {
++        return existing_limit;
++    };
++    let provider_limit = context_window.saturating_mul(i64::from(percent)) / 100;
++    Some(existing_limit.map_or(provider_limit, |existing| existing.min(provider_limit)))
++}
++
++#[cfg(test)]
++#[path = "context_window_tests.rs"]
++mod tests;
+diff --git a/codex-rs/core/src/session/context_window_tests.rs b/codex-rs/core/src/session/context_window_tests.rs
+new file mode 100644
+index 0000000..e870efe
+--- /dev/null
++++ b/codex-rs/core/src/session/context_window_tests.rs
+@@ -0,0 +1,42 @@
++use super::compact_limit_at_provider_percent;
++use super::provider_compact_percent;
++use pretty_assertions::assert_eq;
++
++#[test]
++fn provider_context_percent_uses_known_window_and_preserves_stricter_limit() {
++    assert_eq!(
++        compact_limit_at_provider_percent(Some(90_000), Some(100_000), Some(50)),
++        Some(50_000)
++    );
++    assert_eq!(
++        compact_limit_at_provider_percent(Some(20_000), Some(100_000), Some(50)),
++        Some(20_000)
++    );
++}
++
++#[test]
++fn provider_context_percent_never_invents_window_or_changes_unconfigured_path() {
++    assert_eq!(
++        compact_limit_at_provider_percent(Some(90_000), None, Some(50)),
++        Some(90_000)
++    );
++    assert_eq!(
++        compact_limit_at_provider_percent(None, None, Some(50)),
++        None
++    );
++    assert_eq!(
++        compact_limit_at_provider_percent(Some(90_000), Some(100_000), None),
++        Some(90_000)
++    );
++}
++
++#[test]
++fn provider_context_percent_never_changes_official_openai_path() {
++    assert_eq!(provider_compact_percent("openai", true, Some(50)), None);
++    assert_eq!(provider_compact_percent("OPENAI", true, Some(50)), None);
++    assert_eq!(provider_compact_percent("openai-alias", true, Some(50)), None);
++    assert_eq!(
++        provider_compact_percent("future-provider", false, Some(50)),
++        Some(50)
++    );
++}
 diff --git a/codex-rs/core/src/session/mod.rs b/codex-rs/core/src/session/mod.rs
 index d5b317f..e677c94 100644
 --- a/codex-rs/core/src/session/mod.rs
@@ -1399,7 +2193,7 @@ index d5b317f..e677c94 100644
  mod turn_suspension;
  mod world_state;
 diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.rs
-index b6a033d..f02d70b 100644
+index b6a033d..a23ecc7 100644
 --- a/codex-rs/core/src/session/turn.rs
 +++ b/codex-rs/core/src/session/turn.rs
 @@ -169,6 +169,7 @@ pub(crate) async fn run_turn(
@@ -1449,12 +2243,16 @@ index b6a033d..f02d70b 100644
                  let SamplingRequestResult {
                      needs_follow_up: model_needs_follow_up,
                      last_agent_message: sampling_request_last_agent_message,
-@@ -690,6 +709,31 @@ pub(crate) async fn run_turn(
+@@ -690,6 +709,35 @@ pub(crate) async fn run_turn(
                  sess.send_event(&turn_context, event).await;
                  break;
              }
 +            Err(e)
-+                if super::turn_guard::enabled(&turn_context.config.model_provider_id)
++                if super::turn_guard::enabled(
++                    &turn_context.config.model_provider_id,
++                    turn_context.provider.info().is_openai(),
++                    turn_context.provider.info().auto_compact_request_interval.is_some(),
++                )
 +                    && super::turn_guard::is_session_turn_limit(&e)
 +                    && !turn_limit_recovery_attempted =>
 +            {
@@ -1481,7 +2279,7 @@ index b6a033d..f02d70b 100644
              Err(e) => {
                  info!("Turn error: {e:#}");
                  let error = e.to_codex_protocol_error();
-@@ -1366,7 +1410,7 @@ async fn run_auto_compact(
+@@ -1366,7 +1414,7 @@ async fn run_auto_compact(
      reason: CompactionReason,
      phase: CompactionPhase,
  ) -> CodexResult<()> {
@@ -1490,7 +2288,7 @@ index b6a033d..f02d70b 100644
      let _profile_guard = turn_context.turn_timing_state.begin_compaction();
      if turn_context.config.features.enabled(Feature::TokenBudget) {
          // Compaction is the reset request, so force a new context window
-@@ -1380,65 +1424,87 @@ async fn run_auto_compact(
+@@ -1380,65 +1428,91 @@ async fn run_auto_compact(
          return Ok(());
      }
  
@@ -1613,7 +2411,11 @@ index b6a033d..f02d70b 100644
 +    }
 +    .await;
 +    if let Err(error) = result {
-+        if super::turn_guard::enabled(&turn_context.config.model_provider_id)
++        if super::turn_guard::enabled(
++            &turn_context.config.model_provider_id,
++            turn_context.provider.info().is_openai(),
++            turn_context.provider.info().auto_compact_request_interval.is_some(),
++        )
 +            && super::turn_guard::is_session_turn_limit(&error)
 +        {
 +            super::turn_guard::compact_if_needed(
@@ -1633,7 +2435,7 @@ index b6a033d..f02d70b 100644
          }
      }
      Ok(())
-@@ -1577,6 +1643,7 @@ async fn run_sampling_request(
+@@ -1577,6 +1651,7 @@ async fn run_sampling_request(
              step_context.as_ref(),
              base_instructions.clone(),
          );
@@ -1641,11 +2443,15 @@ index b6a033d..f02d70b 100644
          let err = match try_run_sampling_request(
              tool_runtime.clone(),
              Arc::clone(&sess),
-@@ -1613,6 +1680,12 @@ async fn run_sampling_request(
+@@ -1613,6 +1688,16 @@ async fn run_sampling_request(
              original_input = Some(prompt.input);
          }
  
-+        if super::turn_guard::enabled(&turn_context.config.model_provider_id)
++        if super::turn_guard::enabled(
++            &turn_context.config.model_provider_id,
++            turn_context.provider.info().is_openai(),
++            turn_context.provider.info().auto_compact_request_interval.is_some(),
++        )
 +            && super::turn_guard::is_session_turn_limit(&err)
 +        {
 +            return Err(err);
@@ -1656,10 +2462,10 @@ index b6a033d..f02d70b 100644
          }
 diff --git a/codex-rs/core/src/session/turn_guard.rs b/codex-rs/core/src/session/turn_guard.rs
 new file mode 100644
-index 0000000..b7c5153
+index 0000000..d945322
 --- /dev/null
 +++ b/codex-rs/core/src/session/turn_guard.rs
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,224 @@
 +//! Compatibility guard for providers with a session limit independent of tokens.
 +//!
 +//! An interval is an operator-selected request budget, not a claimed provider limit.
@@ -1726,12 +2532,21 @@ index 0000000..b7c5153
 +    }
 +}
 +
-+pub(crate) fn enabled(provider: &str) -> bool {
-+    // Never opt the official provider into this compatibility behavior.
-+    matches!(
-+        provider.to_ascii_lowercase().as_str(),
-+        "xingchi" | "omniai" | "agentrouter"
-+    )
++pub(crate) fn enabled(
++    provider: &str,
++    native_openai_provider: bool,
++    has_configured_interval: bool,
++) -> bool {
++    // Preserve the current compatibility set and let future external providers
++    // opt in through their provider-local request budget. Never alter OpenAI's
++    // native behavior, even if a stale config carries an interval.
++    if native_openai_provider || provider.eq_ignore_ascii_case("openai") {
++        return false;
++    }
++    has_configured_interval
++        || ["xingchi", "omniai", "agentrouter"]
++            .iter()
++            .any(|known| provider.eq_ignore_ascii_case(known))
 +}
 +
 +pub(crate) fn is_session_turn_limit(error: &CodexErr) -> bool {
@@ -1787,7 +2602,11 @@ index 0000000..b7c5153
 +}
 +
 +pub(crate) async fn initialize(sess: &Session, context: &TurnContext) {
-+    if enabled(&context.config.model_provider_id) {
++    if enabled(
++        &context.config.model_provider_id,
++        context.provider.info().is_openai(),
++        context.provider.info().auto_compact_request_interval.is_some(),
++    ) {
 +        let has_history = sess.clone_history().await.raw_items().len() != 0;
 +        sess.state.lock().await.session_turn_guard.select(
 +            &context.config.model_provider_id,
@@ -1798,13 +2617,21 @@ index 0000000..b7c5153
 +}
 +
 +pub(crate) async fn record_request(sess: &Session, context: &TurnContext) {
-+    if enabled(&context.config.model_provider_id) {
++    if enabled(
++        &context.config.model_provider_id,
++        context.provider.info().is_openai(),
++        context.provider.info().auto_compact_request_interval.is_some(),
++    ) {
 +        sess.state.lock().await.session_turn_guard.record_request();
 +    }
 +}
 +
 +pub(crate) async fn record_compacted(sess: &Session, context: &TurnContext) {
-+    if enabled(&context.config.model_provider_id) {
++    if enabled(
++        &context.config.model_provider_id,
++        context.provider.info().is_openai(),
++        context.provider.info().auto_compact_request_interval.is_some(),
++    ) {
 +        sess.state.lock().await.session_turn_guard.compacted();
 +    }
 +}
@@ -1817,7 +2644,11 @@ index 0000000..b7c5153
 +    trigger: GuardTrigger,
 +) -> Result<bool> {
 +    let provider = context.config.model_provider_id.as_str();
-+    if !enabled(provider) {
++    if !enabled(
++        provider,
++        context.provider.info().is_openai(),
++        context.provider.info().auto_compact_request_interval.is_some(),
++    ) {
 +        return Ok(false);
 +    }
 +    let has_history = sess.clone_history().await.raw_items().len() != 0;
@@ -1861,10 +2692,10 @@ index 0000000..b7c5153
 +mod tests;
 diff --git a/codex-rs/core/src/session/turn_guard_tests.rs b/codex-rs/core/src/session/turn_guard_tests.rs
 new file mode 100644
-index 0000000..66c9757
+index 0000000..599423c
 --- /dev/null
 +++ b/codex-rs/core/src/session/turn_guard_tests.rs
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,62 @@
 +use super::*;
 +use pretty_assertions::assert_eq;
 +
@@ -1886,8 +2717,8 @@ index 0000000..66c9757
 +
 +#[test]
 +fn turn_guard_no_invented_limit_and_no_official_provider() {
-+    for provider in ["xingchi", "omniai", "agentrouter"] {
-+        assert!(enabled(provider));
++    for provider in ["xingchi", "omniai", "agentrouter", "future-provider"] {
++        assert!(enabled(provider, false, false));
 +        let mut guard = SessionTurnGuard::default();
 +        guard.select(provider, "test-model", false);
 +        for _ in 0..320 {
@@ -1900,7 +2731,12 @@ index 0000000..66c9757
 +        guard.compacted();
 +        assert!(!guard.due(None));
 +    }
-+    assert!(!enabled("openai"));
++    assert!(!enabled("openai", true, false));
++    assert!(!enabled("OPENAI", true, true));
++    assert!(!enabled("azure", false, false));
++    assert!(!enabled("custom-alias", true, true));
++    assert!(enabled("future-provider", false, true));
++    assert!(!enabled("future-provider", false, false));
 +}
 +
 +#[test]
@@ -1958,85 +2794,93 @@ index e2cfe7c..b84f54e 100644
      )
  }
 diff --git a/codex-rs/core/tests/responses_headers.rs b/codex-rs/core/tests/responses_headers.rs
-index 9beca45..5b9cf81 100644
+index 9beca45..bc4b477 100644
 --- a/codex-rs/core/tests/responses_headers.rs
 +++ b/codex-rs/core/tests/responses_headers.rs
-@@ -72,6 +72,8 @@ async fn responses_stream_includes_subagent_header_on_review() {
+@@ -72,6 +72,9 @@ async fn responses_stream_includes_subagent_header_on_review() {
      .await;
  
      let provider = ModelProviderInfo {
 +        auto_compact_request_interval: None,
++        auto_compact_context_percent: None,
 +        picker_models: Vec::new(),
          name: "mock".into(),
          base_url: Some(format!("{}/v1", server.uri())),
          env_key: None,
-@@ -209,6 +211,8 @@ async fn responses_stream_includes_subagent_header_on_other() {
+@@ -209,6 +212,9 @@ async fn responses_stream_includes_subagent_header_on_other() {
      .await;
  
      let provider = ModelProviderInfo {
 +        auto_compact_request_interval: None,
++        auto_compact_context_percent: None,
 +        picker_models: Vec::new(),
          name: "mock".into(),
          base_url: Some(format!("{}/v1", server.uri())),
          env_key: None,
-@@ -327,6 +331,8 @@ async fn responses_respects_model_info_overrides_from_config() {
+@@ -327,6 +333,9 @@ async fn responses_respects_model_info_overrides_from_config() {
      let request_recorder = responses::mount_sse_once(&server, response_body).await;
  
      let provider = ModelProviderInfo {
 +        auto_compact_request_interval: None,
++        auto_compact_context_percent: None,
 +        picker_models: Vec::new(),
          name: "mock".into(),
          base_url: Some(format!("{}/v1", server.uri())),
          env_key: None,
 diff --git a/codex-rs/core/tests/suite/client.rs b/codex-rs/core/tests/suite/client.rs
-index dfe4d6a..5e84a80 100644
+index dfe4d6a..2a5706b 100644
 --- a/codex-rs/core/tests/suite/client.rs
 +++ b/codex-rs/core/tests/suite/client.rs
-@@ -1506,6 +1506,8 @@ async fn amazon_bedrock_proxy_uses_command_auth_and_custom_headers() {
+@@ -1506,6 +1506,9 @@ async fn amazon_bedrock_proxy_uses_command_auth_and_custom_headers() {
  /// reaches `Completed` without surfacing an auth or transport error to the client.
  async fn send_provider_auth_request(server: &MockServer, auth: ModelProviderAuthInfo) {
      let provider = ModelProviderInfo {
 +        auto_compact_request_interval: None,
++        auto_compact_context_percent: None,
 +        picker_models: Vec::new(),
          name: "corp".into(),
          base_url: Some(format!("{}/v1", server.uri())),
          env_key: None,
-@@ -3004,6 +3006,8 @@ async fn azure_responses_request_does_not_store_and_preserves_prefixed_item_ids(
+@@ -3004,6 +3007,9 @@ async fn azure_responses_request_does_not_store_and_preserves_prefixed_item_ids(
      let resp_mock = mount_sse_once(&server, sse_body.to_string()).await;
  
      let provider = ModelProviderInfo {
 +        auto_compact_request_interval: None,
++        auto_compact_context_percent: None,
 +        picker_models: Vec::new(),
          name: "azure".into(),
          base_url: Some(format!("{}/openai", server.uri())),
          env_key: None,
-@@ -3629,6 +3633,8 @@ async fn azure_overrides_assign_properties_used_for_responses_url() {
+@@ -3629,6 +3635,9 @@ async fn azure_overrides_assign_properties_used_for_responses_url() {
          .await;
  
      let provider = ModelProviderInfo {
 +        auto_compact_request_interval: None,
++        auto_compact_context_percent: None,
 +        picker_models: Vec::new(),
          name: "custom".to_string(),
          base_url: Some(format!("{}/openai", server.uri())),
          // Reuse the existing environment variable to avoid using unsafe code
-@@ -3713,6 +3719,8 @@ async fn env_var_overrides_loaded_auth() {
+@@ -3713,6 +3722,9 @@ async fn env_var_overrides_loaded_auth() {
          .await;
  
      let provider = ModelProviderInfo {
 +        auto_compact_request_interval: None,
++        auto_compact_context_percent: None,
 +        picker_models: Vec::new(),
          name: ModelProviderInfo::create_openai_provider(/*base_url*/ None).name,
          base_url: Some(format!("{}/openai", server.uri())),
          // Reuse the existing environment variable to avoid using unsafe code
 diff --git a/codex-rs/core/tests/suite/client_websockets.rs b/codex-rs/core/tests/suite/client_websockets.rs
-index 3263b9e..9b58db1 100755
+index 3263b9e..42e9389 100755
 --- a/codex-rs/core/tests/suite/client_websockets.rs
 +++ b/codex-rs/core/tests/suite/client_websockets.rs
-@@ -2490,6 +2490,8 @@ fn websocket_provider_with_connect_timeout(
+@@ -2490,6 +2490,9 @@ fn websocket_provider_with_connect_timeout(
      websocket_connect_timeout_ms: Option<u64>,
  ) -> ModelProviderInfo {
      ModelProviderInfo {
 +        auto_compact_request_interval: None,
++        auto_compact_context_percent: None,
 +        picker_models: Vec::new(),
          name: "mock-ws".into(),
          base_url: Some(format!("{}/v1", server.uri())),
@@ -2072,37 +2916,39 @@ index 72fcffe..7772cb1 100644
 +02:message/user:<ENVIRONMENT_CONTEXT:cwd=<CWD>>
 +03:message/user:AFTER_SWITCH_USER
 diff --git a/codex-rs/core/tests/suite/stream_error_allows_next_turn.rs b/codex-rs/core/tests/suite/stream_error_allows_next_turn.rs
-index 32ebbf2..8ce1ff2 100644
+index 32ebbf2..7c20a0a 100644
 --- a/codex-rs/core/tests/suite/stream_error_allows_next_turn.rs
 +++ b/codex-rs/core/tests/suite/stream_error_allows_next_turn.rs
-@@ -64,6 +64,8 @@ async fn continue_after_stream_error() {
+@@ -64,6 +64,9 @@ async fn continue_after_stream_error() {
      // server. Use an existing env var (PATH) to satisfy the auth plumbing
      // without requiring a real secret.
      let provider = ModelProviderInfo {
 +        auto_compact_request_interval: None,
++        auto_compact_context_percent: None,
 +        picker_models: Vec::new(),
          name: "mock-openai".into(),
          base_url: Some(format!("{}/v1", server.uri())),
          env_key: Some("PATH".into()),
 diff --git a/codex-rs/core/tests/suite/stream_no_completed.rs b/codex-rs/core/tests/suite/stream_no_completed.rs
-index d9741d0..42d895d 100644
+index d9741d0..3092d1a 100644
 --- a/codex-rs/core/tests/suite/stream_no_completed.rs
 +++ b/codex-rs/core/tests/suite/stream_no_completed.rs
-@@ -46,6 +46,8 @@ async fn retries_on_early_close() {
+@@ -46,6 +46,9 @@ async fn retries_on_early_close() {
      // environment variables.
  
      let model_provider = ModelProviderInfo {
 +        auto_compact_request_interval: None,
++        auto_compact_context_percent: None,
 +        picker_models: Vec::new(),
          name: "openai".into(),
          base_url: Some(format!("{}/v1", server.uri())),
          // Environment variable that should exist in the test environment.
 diff --git a/codex-rs/core/tests/suite/turn_guard_integration.rs b/codex-rs/core/tests/suite/turn_guard_integration.rs
 new file mode 100644
-index 0000000..7a61c23
+index 0000000..35326e1
 --- /dev/null
 +++ b/codex-rs/core/tests/suite/turn_guard_integration.rs
-@@ -0,0 +1,426 @@
+@@ -0,0 +1,432 @@
 +use super::*;
 +use pretty_assertions::assert_eq;
 +use std::sync::Mutex;
@@ -2278,18 +3124,24 @@ index 0000000..7a61c23
 +#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 +async fn turn_guard_multiple_100_105_cycles_recover_without_user_input() {
 +    // These are fixture limits, not assertions about real provider contracts.
-+    for (provider, limit, http_error) in [
-+        ("xingchi", 100, true),
-+        ("omniai", 105, false),
-+        ("agentrouter", 73, true),
++    for (provider, limit, http_error, interval) in [
++        ("xingchi", 100, true, None),
++        ("omniai", 105, false, None),
++        ("agentrouter", 73, true, None),
++        ("future-provider", 61, true, Some(50)),
 +    ] {
-+        exercise_provider(provider, limit, None, http_error).await;
++        exercise_provider(provider, limit, interval, http_error).await;
 +    }
 +}
 +
 +#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 +async fn turn_guard_prevention_multiple_cycles_below_distinct_fixture_limits() {
-+    for (provider, limit) in [("xingchi", 100), ("omniai", 105), ("agentrouter", 73)] {
++    for (provider, limit) in [
++        ("xingchi", 100),
++        ("omniai", 105),
++        ("agentrouter", 73),
++        ("future-provider", 61),
++    ] {
 +        exercise_provider(provider, limit, Some(50), true).await;
 +    }
 +}
@@ -2530,23 +3382,24 @@ index 0000000..7a61c23
 +    assert_eq!(*steps.lock().unwrap(), 4);
 +}
 diff --git a/codex-rs/login/src/auth_env_telemetry.rs b/codex-rs/login/src/auth_env_telemetry.rs
-index 86cbbfd..1d681c8 100644
+index 86cbbfd..b2a99af 100644
 --- a/codex-rs/login/src/auth_env_telemetry.rs
 +++ b/codex-rs/login/src/auth_env_telemetry.rs
-@@ -59,6 +59,8 @@ mod tests {
+@@ -59,6 +59,9 @@ mod tests {
      #[test]
      fn collect_auth_env_telemetry_buckets_provider_env_key_name() {
          let provider = ModelProviderInfo {
 +            auto_compact_request_interval: None,
++            auto_compact_context_percent: None,
 +            picker_models: Vec::new(),
              name: "Custom".to_string(),
              base_url: None,
              env_key: Some("sk-should-not-leak".to_string()),
 diff --git a/codex-rs/model-provider-info/src/lib.rs b/codex-rs/model-provider-info/src/lib.rs
-index 3fb3e87..f5b82d7 100644
+index 3fb3e87..6fd2f38 100644
 --- a/codex-rs/model-provider-info/src/lib.rs
 +++ b/codex-rs/model-provider-info/src/lib.rs
-@@ -131,6 +131,14 @@ pub struct ModelProviderInfo {
+@@ -131,6 +131,24 @@ pub struct ModelProviderInfo {
      pub request_max_retries: Option<u64>,
      /// Number of times to retry reconnecting a dropped streaming response before failing.
      pub stream_max_retries: Option<u64>,
@@ -2554,6 +3407,16 @@ index 3fb3e87..f5b82d7 100644
 +    /// sampling attempts rather than user turns. This is not a provider limit.
 +    #[serde(default, skip_serializing_if = "Option::is_none")]
 +    pub auto_compact_request_interval: Option<NonZeroU64>,
++    /// Optional external-provider context-window percentage at which to invoke
++    /// Codex's existing token compaction path. It only applies when the selected
++    /// model reports a context window; it is never used to guess one.
++    #[serde(
++        default,
++        deserialize_with = "deserialize_auto_compact_context_percent",
++        skip_serializing_if = "Option::is_none"
++    )]
++    #[schemars(range(min = 1, max = 100))]
++    pub auto_compact_context_percent: Option<u8>,
 +    /// Explicit upstream model IDs to expose as provider-qualified Desktop
 +    /// picker entries. Empty preserves the existing model list.
 +    #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2561,96 +3424,162 @@ index 3fb3e87..f5b82d7 100644
      /// Idle timeout (in milliseconds) to wait for activity on a streaming response before treating
      /// the connection as lost.
      pub stream_idle_timeout_ms: Option<u64>,
-@@ -385,6 +393,8 @@ impl ModelProviderInfo {
+@@ -151,6 +169,19 @@ pub struct ModelProviderInfo {
+     pub supports_standalone_web_search: bool,
+ }
+ 
++fn deserialize_auto_compact_context_percent<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
++where
++    D: serde::Deserializer<'de>,
++{
++    let percent = Option::<u8>::deserialize(deserializer)?;
++    if percent.is_some_and(|percent| !(1..=100).contains(&percent)) {
++        return Err(serde::de::Error::custom(
++            "auto_compact_context_percent must be between 1 and 100",
++        ));
++    }
++    Ok(percent)
++}
++
+ /// AWS SigV4 auth configuration for a model provider.
+ #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
+ #[schemars(deny_unknown_fields)]
+@@ -385,6 +416,9 @@ impl ModelProviderInfo {
  
      pub fn create_openai_provider(base_url: Option<String>) -> ModelProviderInfo {
          ModelProviderInfo {
 +            auto_compact_request_interval: None,
++            auto_compact_context_percent: None,
 +            picker_models: Vec::new(),
              name: OPENAI_PROVIDER_NAME.into(),
              base_url,
              env_key: None,
-@@ -425,6 +435,8 @@ impl ModelProviderInfo {
+@@ -425,6 +459,9 @@ impl ModelProviderInfo {
          aws: Option<ModelProviderAwsAuthInfo>,
      ) -> ModelProviderInfo {
          ModelProviderInfo {
 +            auto_compact_request_interval: None,
++            auto_compact_context_percent: None,
 +            picker_models: Vec::new(),
              name: AMAZON_BEDROCK_PROVIDER_NAME.into(),
              // The runtime provider derives the regional Mantle endpoint when
              // this is unset. A configured value is therefore unambiguously an
-@@ -611,6 +623,8 @@ pub fn create_oss_provider(default_provider_port: u16, wire_api: WireApi) -> Mod
+@@ -611,6 +648,9 @@ pub fn create_oss_provider(default_provider_port: u16, wire_api: WireApi) -> Mod
  
  pub fn create_oss_provider_with_base_url(base_url: &str, wire_api: WireApi) -> ModelProviderInfo {
      ModelProviderInfo {
 +        auto_compact_request_interval: None,
++        auto_compact_context_percent: None,
 +        picker_models: Vec::new(),
          name: "gpt-oss".into(),
          base_url: Some(base_url.into()),
          env_key: None,
 diff --git a/codex-rs/model-provider-info/src/model_provider_info_tests.rs b/codex-rs/model-provider-info/src/model_provider_info_tests.rs
-index d08af0f..63dbcfa 100644
+index d08af0f..ecc9c6d 100644
 --- a/codex-rs/model-provider-info/src/model_provider_info_tests.rs
 +++ b/codex-rs/model-provider-info/src/model_provider_info_tests.rs
-@@ -12,6 +12,8 @@ name = "Ollama"
+@@ -5,6 +5,16 @@ use pretty_assertions::assert_eq;
+ use std::num::NonZeroU64;
+ use tempfile::tempdir;
+ 
++#[test]
++fn auto_compact_context_percent_is_bounded() {
++    let provider: ModelProviderInfo = toml::from_str("auto_compact_context_percent = 50").unwrap();
++    assert_eq!(provider.auto_compact_context_percent, Some(50));
++    for value in [0, 101] {
++        let config = format!("auto_compact_context_percent = {value}");
++        assert!(toml::from_str::<ModelProviderInfo>(&config).is_err());
++    }
++}
++
+ #[test]
+ fn test_deserialize_ollama_model_provider_toml() {
+     let azure_provider_toml = r#"
+@@ -12,6 +22,9 @@ name = "Ollama"
  base_url = "http://localhost:11434/v1"
          "#;
      let expected_provider = ModelProviderInfo {
 +        auto_compact_request_interval: None,
++        auto_compact_context_percent: None,
 +        picker_models: Vec::new(),
          name: "Ollama".into(),
          base_url: Some("http://localhost:11434/v1".into()),
          env_key: None,
-@@ -45,6 +47,8 @@ env_key = "AZURE_OPENAI_API_KEY"
+@@ -45,6 +58,9 @@ env_key = "AZURE_OPENAI_API_KEY"
  query_params = { api-version = "2025-04-01-preview" }
          "#;
      let expected_provider = ModelProviderInfo {
 +        auto_compact_request_interval: None,
++        auto_compact_context_percent: None,
 +        picker_models: Vec::new(),
          name: "Azure".into(),
          base_url: Some("https://xxxxx.openai.azure.com/openai".into()),
          env_key: Some("AZURE_OPENAI_API_KEY".into()),
-@@ -82,6 +86,8 @@ env_http_headers = { "X-Example-Env-Header" = "EXAMPLE_ENV_VAR" }
+@@ -82,6 +98,9 @@ env_http_headers = { "X-Example-Env-Header" = "EXAMPLE_ENV_VAR" }
  supports_standalone_web_search = true
          "#;
      let expected_provider = ModelProviderInfo {
 +        auto_compact_request_interval: None,
++        auto_compact_context_percent: None,
 +        picker_models: Vec::new(),
          name: "Example".into(),
          base_url: Some("https://example.com".into()),
          env_key: Some("API_KEY".into()),
-@@ -256,6 +262,8 @@ fn test_create_amazon_bedrock_provider() {
+@@ -256,6 +275,9 @@ fn test_create_amazon_bedrock_provider() {
      assert_eq!(
          ModelProviderInfo::create_amazon_bedrock_provider(/*aws*/ None),
          ModelProviderInfo {
 +            auto_compact_request_interval: None,
++            auto_compact_context_percent: None,
 +            picker_models: Vec::new(),
              name: "Amazon Bedrock".to_string(),
              base_url: None,
              env_key: None,
-@@ -394,6 +402,8 @@ fn test_built_in_model_providers_include_amazon_bedrock_runtime() {
+@@ -394,6 +416,9 @@ fn test_built_in_model_providers_include_amazon_bedrock_runtime() {
  #[test]
  fn test_merge_configured_model_providers_adds_custom_provider() {
      let custom_provider = ModelProviderInfo {
 +        auto_compact_request_interval: None,
++        auto_compact_context_percent: None,
 +        picker_models: Vec::new(),
          name: "Custom".to_string(),
          base_url: Some("https://example.com/v1".to_string()),
          ..ModelProviderInfo::default()
-@@ -532,6 +542,8 @@ fn test_merge_configured_model_providers_rejects_amazon_bedrock_non_default_fiel
+@@ -532,6 +557,9 @@ fn test_merge_configured_model_providers_rejects_amazon_bedrock_non_default_fiel
      let configured_model_providers = std::collections::HashMap::from([(
          AMAZON_BEDROCK_PROVIDER_ID.to_string(),
          ModelProviderInfo {
 +            auto_compact_request_interval: None,
++            auto_compact_context_percent: None,
 +            picker_models: Vec::new(),
              name: "Custom Bedrock".to_string(),
              aws: Some(ModelProviderAwsAuthInfo {
                  profile: Some("codex-bedrock".to_string()),
 diff --git a/codex-rs/model-provider/src/models_endpoint.rs b/codex-rs/model-provider/src/models_endpoint.rs
-index 4ccb5b7..27d8b41 100644
+index 4ccb5b7..7da59bb 100644
 --- a/codex-rs/model-provider/src/models_endpoint.rs
 +++ b/codex-rs/model-provider/src/models_endpoint.rs
-@@ -45,6 +45,7 @@ pub(crate) struct OpenAiModelsEndpoint {
+@@ -39,12 +39,27 @@ use crate::provider::enforce_managed_residency;
+ const MODELS_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
+ const MODELS_ENDPOINT: &str = "/models";
+ 
++fn model_info_for_external_id(id: String) -> ModelInfo {
++    // An ID-only `/models` entry does not advertise a context window,
++    // reasoning controls, or input modalities. Keep only Codex's generic
++    // fallback metadata and the presence required for the picker.
++    let mut model = codex_models_manager::model_info::model_info_from_slug(&id);
++    model.visibility = codex_protocol::openai_models::ModelVisibility::List;
++    model.context_window = None;
++    model.max_context_window = None;
++    model.auto_compact_token_limit = None;
++    model.supports_reasoning_summary_parameter = false;
++    model.input_modalities = vec![codex_protocol::openai_models::InputModality::Text];
++    model
++}
++
+ /// Provider-owned OpenAI-compatible `/models` endpoint.
+ #[derive(Debug)]
+ pub(crate) struct OpenAiModelsEndpoint {
      provider_info: ModelProviderInfo,
      auth_manager: Option<Arc<AuthManager>>,
      transport_builder: Arc<dyn ModelsTransportBuilder>,
@@ -2658,7 +3587,7 @@ index 4ccb5b7..27d8b41 100644
  }
  
  impl OpenAiModelsEndpoint {
-@@ -56,9 +57,19 @@ impl OpenAiModelsEndpoint {
+@@ -56,9 +71,19 @@ impl OpenAiModelsEndpoint {
              provider_info,
              auth_manager,
              transport_builder: Arc::new(RouteAwareModelsTransportBuilder),
@@ -2678,7 +3607,33 @@ index 4ccb5b7..27d8b41 100644
      async fn auth(&self) -> Option<CodexAuth> {
          match self.auth_manager.as_ref() {
              Some(auth_manager) => auth_manager.auth().await,
-@@ -134,6 +145,13 @@ impl ModelsEndpointClient for OpenAiModelsEndpoint {
+@@ -107,10 +132,21 @@ impl OpenAiModelsEndpoint {
+                 .await?;
+             let client = ModelsClient::new(transport, api_provider, api_auth)
+                 .with_telemetry(Some(request_telemetry));
+-            client
+-                .list_models(request_url, HeaderMap::new())
+-                .await
+-                .map_err(map_api_error)
++            if self.refresh_external {
++                client
++                    .list_external_models(
++                        request_url,
++                        HeaderMap::new(),
++                        model_info_for_external_id,
++                    )
++                    .await
++                    .map_err(map_api_error)
++            } else {
++                client
++                    .list_models(request_url, HeaderMap::new())
++                    .await
++                    .map_err(map_api_error)
++            }
+         })
+         .await
+         .map_err(|_| CodexErr::Timeout)?
+@@ -134,6 +170,13 @@ impl ModelsEndpointClient for OpenAiModelsEndpoint {
          Box::pin(OpenAiModelsEndpoint::uses_codex_backend(self))
      }
  
@@ -2692,7 +3647,31 @@ index 4ccb5b7..27d8b41 100644
      fn list_models<'a>(
          &'a self,
          client_version: &'a str,
-@@ -376,6 +394,7 @@ mod tests {
+@@ -356,6 +399,23 @@ mod tests {
+         assert!(!endpoint.has_command_auth());
+     }
+ 
++    #[test]
++    fn provider_selection_external_id_only_model_has_no_assumed_context_capabilities() {
++        let model = model_info_for_external_id("future/id".to_string());
++
++        assert_eq!(model.slug, "future/id");
++        assert_eq!(model.visibility, codex_protocol::openai_models::ModelVisibility::List);
++        assert_eq!(model.context_window, None);
++        assert_eq!(model.max_context_window, None);
++        assert_eq!(model.auto_compact_token_limit, None);
++        assert!(!model.supports_reasoning_summary_parameter);
++        assert!(model.supported_reasoning_levels.is_empty());
++        assert_eq!(
++            model.input_modalities,
++            vec![codex_protocol::openai_models::InputModality::Text]
++        );
++    }
++
+     #[tokio::test]
+     async fn model_request_uses_request_time_proxy_policy_and_exact_url() {
+         let server = MockServer::start().await;
+@@ -376,6 +436,7 @@ mod tests {
              transport_builder: Arc::new(RecordingTransportBuilder {
                  observed_request: Arc::clone(&observed_request),
              }),
@@ -2700,7 +3679,7 @@ index 4ccb5b7..27d8b41 100644
          };
  
          endpoint
-@@ -421,6 +440,7 @@ mod tests {
+@@ -421,6 +482,7 @@ mod tests {
              transport_builder: Arc::new(RecordingTransportBuilder {
                  observed_request: Arc::new(Mutex::new(None)),
              }),
@@ -2709,7 +3688,7 @@ index 4ccb5b7..27d8b41 100644
  
          set_default_client_residency_requirement(Some(ResidencyRequirement::Us));
 diff --git a/codex-rs/model-provider/src/provider.rs b/codex-rs/model-provider/src/provider.rs
-index 027850b..0bc446e 100644
+index 027850b..895babf 100644
 --- a/codex-rs/model-provider/src/provider.rs
 +++ b/codex-rs/model-provider/src/provider.rs
 @@ -219,6 +219,11 @@ pub trait ModelProvider: fmt::Debug + Send + Sync {
@@ -2772,43 +3751,47 @@ index 027850b..0bc446e 100644
      fn models_manager_without_cache(
          &self,
          config_model_catalog: Option<ModelsResponse>,
-@@ -568,6 +607,8 @@ mod tests {
+@@ -568,6 +607,9 @@ mod tests {
  
      fn provider_for(base_url: String) -> ModelProviderInfo {
          ModelProviderInfo {
 +            auto_compact_request_interval: None,
++            auto_compact_context_percent: None,
 +            picker_models: Vec::new(),
              name: "mock".into(),
              base_url: Some(base_url),
              env_key: None,
-@@ -664,6 +705,8 @@ mod tests {
+@@ -664,6 +706,9 @@ mod tests {
              ),
              (
                  ModelProviderInfo {
 +                    auto_compact_request_interval: None,
++                    auto_compact_context_percent: None,
 +                    picker_models: Vec::new(),
                      name: "Azure".to_string(),
                      base_url: Some("https://example.com/openai".to_string()),
                      ..ModelProviderInfo::default()
-@@ -672,6 +715,8 @@ mod tests {
+@@ -672,6 +717,9 @@ mod tests {
              ),
              (
                  ModelProviderInfo {
 +                    auto_compact_request_interval: None,
++                    auto_compact_context_percent: None,
 +                    picker_models: Vec::new(),
                      name: "Custom".to_string(),
                      base_url: Some("https://example.openai.azure.com/openai/v1".to_string()),
                      ..ModelProviderInfo::default()
-@@ -1003,6 +1048,8 @@ mod tests {
+@@ -1003,6 +1051,9 @@ mod tests {
      fn custom_non_openai_provider_returns_no_account_state() {
          let provider = create_model_provider(
              ModelProviderInfo {
 +                auto_compact_request_interval: None,
++                auto_compact_context_percent: None,
 +                picker_models: Vec::new(),
                  name: "Custom".to_string(),
                  base_url: Some("http://localhost:1234/v1".to_string()),
                  wire_api: WireApi::Responses,
-@@ -1211,3 +1258,7 @@ mod tests {
+@@ -1211,3 +1262,7 @@ mod tests {
          );
      }
  }
@@ -2850,7 +3833,7 @@ index 0000000..bcf36e6
 +    );
 +}
 diff --git a/codex-rs/models-manager/src/manager.rs b/codex-rs/models-manager/src/manager.rs
-index 45835c3..d890f48 100644
+index 45835c3..7cc3105 100644
 --- a/codex-rs/models-manager/src/manager.rs
 +++ b/codex-rs/models-manager/src/manager.rs
 @@ -41,6 +41,15 @@ pub trait ModelsEndpointClient: fmt::Debug + Send + Sync {
@@ -2959,7 +3942,78 @@ index 45835c3..d890f48 100644
          }
      }
  }
-@@ -435,7 +486,7 @@ impl OpenAiModelsManager {
+@@ -347,6 +398,12 @@ impl OpenAiModelsManager {
+             .await
+         {
+             error!("failed to refresh available models: {err}");
++            if self.authoritative_remote {
++                // A failed authorized discovery is not permission to advertise a
++                // catalog fetched with older credentials. Other managers remain intact.
++                self.remote_models.write().await.clear();
++                *self.etag.write().await = None;
++            }
+         }
+         ModelsResponse {
+             models: self.get_remote_models().await,
+@@ -354,6 +411,15 @@ impl OpenAiModelsManager {
+     }
+ 
+     async fn refresh_if_new_etag(&self, etag: String, http_client_factory: HttpClientFactory) {
++        if self.authoritative_remote {
++            if let Err(err) = self
++                .refresh_available_models(RefreshStrategy::Online, &http_client_factory)
++                .await
++            {
++                error!("failed to refresh authorized provider model catalog: {err}");
++            }
++            return;
++        }
+         let current_etag = self.get_etag().await;
+         if current_etag.clone().is_some() && current_etag.as_deref() == Some(etag.as_str()) {
+             if let Some(cache) = self.cache.as_ref()
+@@ -377,6 +443,18 @@ impl OpenAiModelsManager {
+         refresh_strategy: RefreshStrategy,
+         http_client_factory: &HttpClientFactory,
+     ) -> CoreResult<()> {
++        if self.authoritative_remote {
++            if refresh_strategy == RefreshStrategy::Offline {
++                // Never surface an old permission-scoped model list when the owner
++                // explicitly requested an offline catalog.
++                self.remote_models.write().await.clear();
++                *self.etag.write().await = None;
++                return Ok(());
++            }
++            // External picker catalogs are permission-scoped at request time. Disk
++            // TTL cannot establish that the current key still permits cached IDs.
++            return self.fetch_and_update_models(http_client_factory).await;
++        }
+         if !self.should_refresh_models().await {
+             if matches!(
+                 refresh_strategy,
+@@ -414,10 +492,20 @@ impl OpenAiModelsManager {
+         http_client_factory: &HttpClientFactory,
+     ) -> CoreResult<()> {
+         let client_version = crate::client_version_to_whole();
+-        let (models, etag) = self
++        let (models, etag) = match self
+             .endpoint_client
+             .list_models(&client_version, http_client_factory.clone())
+-            .await?;
++            .await
++        {
++            Ok(response) => response,
++            Err(err) => {
++                if self.authoritative_remote {
++                    self.remote_models.write().await.clear();
++                    *self.etag.write().await = None;
++                }
++                return Err(err);
++            }
++        };
+         self.apply_remote_models(models.clone()).await;
+         *self.etag.write().await = etag.clone();
+         if let Some(cache) = self.cache.as_ref() {
+@@ -435,7 +523,7 @@ impl OpenAiModelsManager {
      }
  
      async fn should_refresh_models(&self) -> bool {
@@ -2968,7 +4022,7 @@ index 45835c3..d890f48 100644
      }
  
      async fn get_etag(&self) -> Option<String> {
-@@ -444,6 +495,10 @@ impl OpenAiModelsManager {
+@@ -444,6 +532,10 @@ impl OpenAiModelsManager {
  
      /// Replace the cached remote models and rebuild the derived presets list.
      async fn apply_remote_models(&self, models: Vec<ModelInfo>) {
@@ -2979,7 +4033,18 @@ index 45835c3..d890f48 100644
          // Use the remote models list as the source of truth if it contains at least one
          // non-hidden model and the user is using ChatGPT auth.
          let should_use_remote_models_only = !models.is_empty()
-@@ -594,6 +649,15 @@ fn load_remote_models_from_file() -> Result<Vec<ModelInfo>, std::io::Error> {
+@@ -483,8 +575,8 @@ impl OpenAiModelsManager {
+             codex_otel::start_global_timer("codex.remote_models.load_cache.duration_ms", &[]);
+         let client_version = crate::client_version_to_whole();
+         info!(client_version, "models cache: evaluating cache eligibility");
+-        // TODO(celia-oai): Include provider identity in cache eligibility so switching
+-        // providers does not reuse a fresh models_cache.json entry from another provider.
++        // External managers have a provider-specific cache path; the official
++        // manager retains its original cache location and refresh policy.
+         let cache_entry = match cache.load(&client_version).await {
+             Ok(Some(cache_entry)) => cache_entry,
+             Ok(None) => {
+@@ -594,6 +686,15 @@ fn load_remote_models_from_file() -> Result<Vec<ModelInfo>, std::io::Error> {
      Ok(crate::bundled_models_response()?.models)
  }
  
@@ -2995,63 +4060,283 @@ index 45835c3..d890f48 100644
  fn default_model_from_available(available: Vec<ModelPreset>) -> String {
      available
          .iter()
+diff --git a/codex-rs/models-manager/src/manager_tests.rs b/codex-rs/models-manager/src/manager_tests.rs
+index 324ca42..be17089 100644
+--- a/codex-rs/models-manager/src/manager_tests.rs
++++ b/codex-rs/models-manager/src/manager_tests.rs
+@@ -30,6 +30,9 @@ use tempfile::tempdir;
+ #[path = "model_info_overrides_tests.rs"]
+ mod model_info_overrides_tests;
+ 
++#[path = "provider_catalog_tests.rs"]
++mod provider_catalog_tests;
++
+ const DEFAULT_HTTP_CLIENT_FACTORY: HttpClientFactory =
+     HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault);
+ 
+diff --git a/codex-rs/models-manager/src/provider_catalog_tests.rs b/codex-rs/models-manager/src/provider_catalog_tests.rs
+new file mode 100644
+index 0000000..1ab160c
+--- /dev/null
++++ b/codex-rs/models-manager/src/provider_catalog_tests.rs
+@@ -0,0 +1,195 @@
++use super::*;
++use crate::cache::ModelsCacheEntry;
++use crate::manager::ModelsEndpointFuture;
++use crate::manager::ModelsEndpointClient;
++use crate::manager::RefreshStrategy;
++use codex_http_client::HttpClientFactory;
++use codex_protocol::error::Result as CoreResult;
++use codex_protocol::openai_models::ModelInfo;
++use codex_protocol::openai_models::ModelsResponse;
++use pretty_assertions::assert_eq;
++use std::collections::VecDeque;
++use std::sync::Arc;
++use std::sync::Mutex;
++use std::sync::atomic::AtomicUsize;
++use std::sync::atomic::Ordering;
++
++#[derive(Debug)]
++struct ExternalCatalogEndpoint {
++    responses: Mutex<VecDeque<CoreResult<Vec<ModelInfo>>>>,
++    fetches: AtomicUsize,
++}
++
++impl ExternalCatalogEndpoint {
++    fn new(responses: Vec<CoreResult<Vec<ModelInfo>>>) -> Arc<Self> {
++        Arc::new(Self {
++            responses: Mutex::new(responses.into()),
++            fetches: AtomicUsize::new(0),
++        })
++    }
++
++    fn fetches(&self) -> usize {
++        self.fetches.load(Ordering::SeqCst)
++    }
++}
++
++impl ModelsEndpointClient for ExternalCatalogEndpoint {
++    fn has_command_auth(&self) -> bool {
++        false
++    }
++
++    fn uses_codex_backend(&self) -> ModelsEndpointFuture<'_, bool> {
++        Box::pin(async { false })
++    }
++
++    fn should_refresh_models(&self) -> ModelsEndpointFuture<'_, bool> {
++        Box::pin(async { true })
++    }
++
++    fn list_models<'a>(
++        &'a self,
++        _client_version: &'a str,
++        _http_client_factory: HttpClientFactory,
++    ) -> ModelsEndpointFuture<'a, CoreResult<(Vec<ModelInfo>, Option<String>)>> {
++        Box::pin(async move {
++            self.fetches.fetch_add(1, Ordering::SeqCst);
++            let result = self
++                .responses
++                .lock()
++                .expect("external response lock should not be poisoned")
++                .pop_front()
++                .unwrap_or_else(|| Ok(Vec::new()))?;
++            Ok((result, Some("external-catalog-etag".to_string())))
++        })
++    }
++}
++
++fn external_model(slug: &str) -> ModelInfo {
++    remote_model(slug, slug, 0)
++}
++
++fn external_manager(
++    home: &Path,
++    provider_id: &str,
++    endpoint: Arc<dyn ModelsEndpointClient>,
++) -> OpenAiModelsManager {
++    OpenAiModelsManager::new_for_provider(
++        home.to_path_buf(),
++        provider_id,
++        endpoint,
++        /*auth_manager*/ None,
++    )
++}
++
++#[tokio::test]
++async fn provider_selection_external_catalog_refreshes_after_cached_catalog_exists() {
++    let home = tempdir().expect("temporary Codex home");
++    let original = external_model("id-returned-before-auth-change");
++    let current = external_model("id-allowed-by-current-auth");
++    let endpoint = ExternalCatalogEndpoint::new(vec![
++        Ok(vec![original]),
++        Ok(vec![current.clone()]),
++    ]);
++    let manager = external_manager(home.path(), "unregistered-provider", endpoint.clone());
++
++    for _ in 0..2 {
++        manager
++            .refresh_available_models(
++                RefreshStrategy::OnlineIfUncached,
++                &DEFAULT_HTTP_CLIENT_FACTORY,
++            )
++            .await
++            .expect("external discovery should succeed");
++    }
++
++    assert_eq!(endpoint.fetches(), 2);
++    assert_eq!(manager.get_remote_models().await, vec![current.clone()]);
++    let cache_path = home
++        .path()
++        .join("models")
++        .join(provider_cache_segment("unregistered-provider"))
++        .join(MODEL_CACHE_FILE);
++    assert!(cache_path.is_file(), "provider catalog cache should be written");
++}
++
++#[tokio::test]
++async fn provider_selection_external_failure_clears_only_that_providers_old_catalog() {
++    let home = tempdir().expect("temporary Codex home");
++    let revoked = external_model("previously-permitted-id");
++    let still_allowed = external_model("other-provider-current-id");
++    let first_endpoint = ExternalCatalogEndpoint::new(vec![
++        Ok(vec![revoked]),
++        Err(codex_protocol::error::CodexErr::Fatal(
++            "authorization rejected".to_string(),
++        )),
++    ]);
++    let second_endpoint = ExternalCatalogEndpoint::new(vec![Ok(vec![still_allowed.clone()])]);
++    let first = external_manager(home.path(), "provider-one", first_endpoint.clone());
++    let second = external_manager(home.path(), "provider-two", second_endpoint);
++
++    first
++        .refresh_available_models(RefreshStrategy::OnlineIfUncached, &DEFAULT_HTTP_CLIENT_FACTORY)
++        .await
++        .expect("initial authorized discovery should succeed");
++    second
++        .refresh_available_models(RefreshStrategy::OnlineIfUncached, &DEFAULT_HTTP_CLIENT_FACTORY)
++        .await
++        .expect("second provider discovery should succeed");
++
++    let denied_catalog = first.raw_model_catalog(RefreshStrategy::OnlineIfUncached, DEFAULT_HTTP_CLIENT_FACTORY).await;
++    assert!(denied_catalog.models.is_empty(), "failed fresh auth must not leave stale model IDs listed");
++    assert!(first.get_remote_models().await.is_empty());
++    assert_eq!(second.get_remote_models().await, vec![still_allowed]);
++    assert_eq!(first_endpoint.fetches(), 2);
++}
++
++#[tokio::test]
++async fn provider_selection_external_catalog_cache_paths_are_provider_partitioned() {
++    let home = tempdir().expect("temporary Codex home");
++    for (provider_id, model_id) in [("provider-alpha", "alpha-model"), ("provider-beta", "beta-model")] {
++        let endpoint = ExternalCatalogEndpoint::new(vec![Ok(vec![external_model(model_id)])]);
++        let manager = external_manager(home.path(), provider_id, endpoint);
++        manager
++            .refresh_available_models(RefreshStrategy::Online, &DEFAULT_HTTP_CLIENT_FACTORY)
++            .await
++            .expect("provider catalog should refresh");
++    }
++    let first_path = home.path().join("models").join(provider_cache_segment("provider-alpha")).join(MODEL_CACHE_FILE);
++    let second_path = home.path().join("models").join(provider_cache_segment("provider-beta")).join(MODEL_CACHE_FILE);
++    assert!(first_path.is_file());
++    assert!(second_path.is_file());
++    assert_ne!(first_path, second_path);
++    let first_entry: ModelsCacheEntry = serde_json::from_slice(&std::fs::read(first_path).expect("read first provider cache"))
++        .expect("first provider cache shape");
++    let second_entry: ModelsCacheEntry = serde_json::from_slice(&std::fs::read(second_path).expect("read second provider cache"))
++        .expect("second provider cache shape");
++    assert_eq!(first_entry.models[0].slug, "alpha-model");
++    assert_eq!(second_entry.models[0].slug, "beta-model");
++    assert_ne!(
++        ModelsResponse {
++            models: first_entry.models
++        },
++        ModelsResponse {
++            models: second_entry.models
++        }
++    );
++}
++
++#[tokio::test]
++async fn provider_selection_external_offline_never_reuses_cached_authorization_list() {
++    let home = tempdir().expect("temporary Codex home");
++    let endpoint = ExternalCatalogEndpoint::new(vec![Ok(vec![external_model("cached-id")])]);
++    let manager = external_manager(home.path(), "offline-provider", endpoint.clone());
++    manager
++        .refresh_available_models(RefreshStrategy::Online, &DEFAULT_HTTP_CLIENT_FACTORY)
++        .await
++        .expect("initial authorized discovery should succeed");
++    assert_eq!(manager.get_remote_models().await.len(), 1);
++
++    manager
++        .refresh_available_models(RefreshStrategy::Offline, &DEFAULT_HTTP_CLIENT_FACTORY)
++        .await
++        .expect("offline strategy should not fail");
++    assert!(manager.get_remote_models().await.is_empty());
++    assert_eq!(endpoint.fetches(), 1, "offline mode must not serve cached IDs or fetch");
++}
 diff --git a/codex-rs/tui/src/app/tests/recap_generation_tests.rs b/codex-rs/tui/src/app/tests/recap_generation_tests.rs
-index ff3992f..58cef7e 100644
+index ff3992f..632d25c 100644
 --- a/codex-rs/tui/src/app/tests/recap_generation_tests.rs
 +++ b/codex-rs/tui/src/app/tests/recap_generation_tests.rs
-@@ -91,6 +91,8 @@ stream_max_retries = 0
+@@ -91,6 +91,9 @@ stream_max_retries = 0
      app.config.model = Some(MODEL.to_string());
      app.config.model_provider_id = MODEL_PROVIDER_ID.to_string();
      app.config.model_provider = ModelProviderInfo {
 +        auto_compact_request_interval: None,
++        auto_compact_context_percent: None,
 +        picker_models: Vec::new(),
          name: "Recap generation test".to_string(),
          base_url: Some(format!("{}/v1", model_server.uri())),
          request_max_retries: Some(0),
 diff --git a/codex-rs/tui/src/app/tests/safety_buffering.rs b/codex-rs/tui/src/app/tests/safety_buffering.rs
-index fd7baef..8ce9df7 100644
+index fd7baef..9985a2d 100644
 --- a/codex-rs/tui/src/app/tests/safety_buffering.rs
 +++ b/codex-rs/tui/src/app/tests/safety_buffering.rs
-@@ -207,6 +207,8 @@ stream_max_retries = 0
+@@ -207,6 +207,9 @@ stream_max_retries = 0
      app.config.model = Some(CURRENT_MODEL.to_string());
      app.config.model_provider_id = MODEL_PROVIDER_ID.to_string();
      app.config.model_provider = ModelProviderInfo {
 +        auto_compact_request_interval: None,
++        auto_compact_context_percent: None,
 +        picker_models: Vec::new(),
          name: "Interrupt test".to_string(),
          base_url: Some(format!("{}/v1", server.uri())),
          request_max_retries: Some(0),
-@@ -533,6 +535,8 @@ goals = true
+@@ -533,6 +536,9 @@ goals = true
      app.config.model = Some(CURRENT_MODEL.to_string());
      app.config.model_provider_id = MODEL_PROVIDER_ID.to_string();
      app.config.model_provider = ModelProviderInfo {
 +        auto_compact_request_interval: None,
++        auto_compact_context_percent: None,
 +        picker_models: Vec::new(),
          name: "Safety retry test".to_string(),
          base_url: Some(format!("{}/v1", server.uri())),
          request_max_retries: Some(0),
 diff --git a/codex-rs/tui/src/app/thread_title_tests.rs b/codex-rs/tui/src/app/thread_title_tests.rs
-index 6044fd8..318d512 100644
+index 6044fd8..7353e3e 100644
 --- a/codex-rs/tui/src/app/thread_title_tests.rs
 +++ b/codex-rs/tui/src/app/thread_title_tests.rs
-@@ -151,6 +151,8 @@ async fn slash_rename_generates_editable_title_through_embedded_app_server()
+@@ -151,6 +151,9 @@ async fn slash_rename_generates_editable_title_through_embedded_app_server()
      app.config.model = Some("gpt-5.2".to_string());
      app.config.model_provider_id = provider_id.to_string();
      app.config.model_provider = ModelProviderInfo {
 +        auto_compact_request_interval: None,
++        auto_compact_context_percent: None,
 +        picker_models: Vec::new(),
          name: "Thread title test".to_string(),
          base_url: Some(format!("{}/v1", server.uri())),
          request_max_retries: Some(0),
 diff --git a/codex-rs/tui/src/status/tests.rs b/codex-rs/tui/src/status/tests.rs
-index a4bcb3b..e0c4950 100644
+index a4bcb3b..8e3efe9 100644
 --- a/codex-rs/tui/src/status/tests.rs
 +++ b/codex-rs/tui/src/status/tests.rs
-@@ -781,6 +781,8 @@ async fn status_model_provider_uses_bedrock_runtime_base_url_and_gates_usage_lin
+@@ -781,6 +781,9 @@ async fn status_model_provider_uses_bedrock_runtime_base_url_and_gates_usage_lin
  
      config.model_provider_id = "openai-proxy".to_string();
      config.model_provider = ModelProviderInfo {
 +        auto_compact_request_interval: None,
++        auto_compact_context_percent: None,
 +        picker_models: Vec::new(),
          name: "OpenAI Proxy".to_string(),
          base_url: Some("https://openai-proxy.example/v1".to_string()),

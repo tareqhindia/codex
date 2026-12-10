@@ -156,17 +156,17 @@ jobs:
 
       - name: Scoped lint fixes before testing and building
         run: |
-          just fix --allow-staged -p codex-core -p codex-app-server -p codex-model-provider -p codex-model-provider-info -p codex-api *>&1 | Tee-Object rescue-evidence/clippy-fix.log
+          just fix --allow-staged -p codex-core -p codex-app-server -p codex-model-provider -p codex-model-provider-info -p codex-models-manager -p codex-api *>&1 | Tee-Object rescue-evidence/clippy-fix.log
           if ($LASTEXITCODE -ne 0) { throw 'Scoped lint fixes failed' }
 
       - name: Combined fix tests - synthetic requests only
         run: |
-          just test -p codex-core -p codex-app-server -p codex-model-provider-info -p codex-model-provider -p codex-api --test-threads 1 -E 'test(turn_guard_) | test(provider_selection_)' *>&1 | Tee-Object rescue-evidence/combined-tests.log
+          just test -p codex-core -p codex-app-server -p codex-model-provider-info -p codex-model-provider -p codex-models-manager -p codex-api --test-threads 1 -E 'test(turn_guard_) | test(provider_selection_) | test(provider_context_percent_)' *>&1 | Tee-Object rescue-evidence/combined-tests.log
           if ($LASTEXITCODE -ne 0) { throw 'Combined fix tests failed' }
 
       - name: Compact, portability and Retry regressions
         run: |
-          just test -p codex-core -p codex-app-server -p codex-model-provider-info -p codex-model-provider -p codex-api --test-threads 1 -E 'test(compact) | test(portability) | test(retry) | test(reconnect) | test(thread_settings_update)' *>&1 | Tee-Object rescue-evidence/regressions.log
+          just test -p codex-core -p codex-app-server -p codex-model-provider-info -p codex-model-provider -p codex-models-manager -p codex-api --test-threads 1 -E 'test(compact) | test(portability) | test(retry) | test(reconnect) | test(thread_settings_update)' *>&1 | Tee-Object rescue-evidence/regressions.log
           if ($LASTEXITCODE -ne 0) { throw 'Regression tests failed' }
 
       - name: Build one Windows Release candidate using the same dependency cache
@@ -179,7 +179,7 @@ jobs:
 
       - name: Scoped lint validation and final source evidence
         run: |
-          just clippy -p codex-core -p codex-app-server -p codex-model-provider -p codex-model-provider-info -p codex-api *>&1 | Tee-Object rescue-evidence/clippy.log
+          just clippy -p codex-core -p codex-app-server -p codex-model-provider -p codex-model-provider-info -p codex-models-manager -p codex-api *>&1 | Tee-Object rescue-evidence/clippy.log
           if ($LASTEXITCODE -ne 0) { throw 'Scoped lint failed' }
           # Do not silently ship an executable built from different source.
           git diff HEAD --binary --output=rescue-evidence/cloud-final.patch
