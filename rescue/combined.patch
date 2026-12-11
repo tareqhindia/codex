@@ -499,7 +499,7 @@ index 4b22aca..eb5874d 100644
  mod search;
  mod thread_enrichment;
 diff --git a/codex-rs/app-server/src/request_processors/catalog_processor.rs b/codex-rs/app-server/src/request_processors/catalog_processor.rs
-index 0b2178e..047d200 100644
+index 0b2178e..3d3d10f 100644
 --- a/codex-rs/app-server/src/request_processors/catalog_processor.rs
 +++ b/codex-rs/app-server/src/request_processors/catalog_processor.rs
 @@ -1,6 +1,7 @@
@@ -526,7 +526,7 @@ index 0b2178e..047d200 100644
          params: ModelListParams,
      ) -> Result<ModelListResponse, JSONRPCErrorError> {
          let ModelListParams {
-@@ -250,12 +253,94 @@ impl CatalogRequestProcessor {
+@@ -250,12 +253,95 @@ impl CatalogRequestProcessor {
              cursor,
              include_hidden,
          } = params;
@@ -585,39 +585,40 @@ index 0b2178e..047d200 100644
 +                model.model = model.id.clone();
 +            }
 +        }
-+        let mut external_providers = config
++        let external_providers = config
 +            .model_providers
 +            .iter()
-+            .filter(|(provider_id, _)| !builtins.contains_key(*provider_id))
-+            .map(|(provider_id, provider_info)| (provider_id.clone(), provider_info.clone()))
-+            .collect::<Vec<_>>();
++            .filter(|(provider_id, _)| !builtins.contains_key(*provider_id));
 +        // Built-in backends remain opt-in. If one is the active provider, list
 +        // it through its normal endpoint; do not probe local/AWS backends just
 +        // because their definitions are present in the merged config.
-+        if config.model_provider_id != "openai"
++        let active_builtin_provider = if config.model_provider_id != "openai"
 +            && builtins.contains_key(&config.model_provider_id)
-+            && let Some(provider_info) = config.model_providers.get(&config.model_provider_id)
 +        {
-+            external_providers.push((config.model_provider_id.clone(), provider_info.clone()));
-+        }
++            config
++                .model_providers
++                .get_key_value(&config.model_provider_id)
++        } else {
++            None
++        };
 +        let external = external_providers
-+            .into_iter()
++            .chain(active_builtin_provider)
 +            .map(|(provider_id, provider_info)| {
-+                let provider = create_model_provider(provider_info, None);
++                let provider = create_model_provider(provider_info.clone(), None);
 +                let codex_home = config.codex_home.to_path_buf();
 +                let http_client_factory = http_client_factory.clone();
 +                async move {
 +                    provider
 +                        .models_manager_for_provider(
 +                            codex_home,
-+                            &provider_id,
++                            provider_id,
 +                            /*config_model_catalog*/ None,
 +                        )
 +                        .list_models(RefreshStrategy::OnlineIfUncached, http_client_factory)
 +                        .await
 +                        .into_iter()
 +                        .filter(|preset| include_hidden.unwrap_or(false) || preset.show_in_picker)
-+                        .map(|preset| crate::models::provider_model_from_preset(&provider_id, preset))
++                        .map(|preset| crate::models::provider_model_from_preset(provider_id, preset))
 +                        .collect::<Vec<_>>()
 +                }
 +            });
