@@ -1662,7 +1662,7 @@ index 0000000..63f94f7
 +    Ok(())
 +}
 diff --git a/codex-rs/app-server/tests/suite/v2/thread_settings_update.rs b/codex-rs/app-server/tests/suite/v2/thread_settings_update.rs
-index dee123f..182cf5b 100644
+index dee123f..06c54ed 100644
 --- a/codex-rs/app-server/tests/suite/v2/thread_settings_update.rs
 +++ b/codex-rs/app-server/tests/suite/v2/thread_settings_update.rs
 @@ -23,6 +23,8 @@ use codex_app_server_protocol::TurnStartParams;
@@ -1703,8 +1703,8 @@ index dee123f..182cf5b 100644
 +    // Take precedence over the helper's single empty /models response.
 +    Mock::given(method("GET"))
 +        .and(path("/v1/models"))
-+        .with_priority(/*p*/ 1)
 +        .respond_with(ResponseTemplate::new(200).set_body_json(bundled_models_response()?))
++        .with_priority(/*p*/ 1)
 +        .expect(1..)
 +        .mount(&server)
 +        .await;
