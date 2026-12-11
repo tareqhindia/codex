@@ -1,0 +1,17 @@
+# Codex Desktop rescue on official 0.177.1
+
+The source base is OpenAI's rust-v0.177.1 tag at 68bee04c62461278e97c4b88a9b04770aaa8539b. The executable sections and all non-signing bytes of its official Windows CLI matched the CLI bundled in Store Desktop 26.1209.2770.0. A port release is a custom candidate derived from this source, with its own revision and artifact manifest. [Official source release](https://github.com/openai/codex/releases/tag/rust-v0.177.1)
+
+Keep the rescue code and its hosted verification in dependent Git commits on a branch above the pinned official tag. For future maintenance, resolve and verify the source for the target signed Desktop, then apply the series in order with git am -3 in a fresh repository. Recheck native policy boundaries and use upstream implementations when they already cover a change. Review the actual resulting tree and record its digest before approval. Keep historical evidence and exact last validated Desktop/candidate pairs available for diagnosis and rollback.
+
+## Qualification
+
+The approved-branch Windows workflow verifies the source and formatting, runs the affected Rust tests and Clippy, checks that generated schema matches the committed tree, builds the minimal Windows pack, and sends the native Desktop startup commands to the resulting CLI in disposable signed-out profiles. It publishes redacted receipts and bound binary hashes. The managed tests exercise native account and policy transitions through synthetic endpoints. The signed-out binary smoke cannot qualify live accounts or organization entitlements.
+
+After artifact verification, run the retained 85-request two-cycle checker on the candidate in a new isolated profile. Keep the same predicates for repeated automatic Compact, the occupied next-window slot, and recall on the same thread. An authenticated owner-operated Desktop test then verifies the picker, current native policy, context preservation and switching, Compact and Retry, and a cold restart. An independent provider observation is required for a provider-side counter reset claim. Preserve the prior live request limits and postponed integrations.
+
+## Windows updates and rollback
+
+Keep the official installation on its usual update path with its normal icon and signed package. An isolated launch may use only an approved pair of Desktop package version and executable/ASAR hashes, candidate revision and binary hashes, and a separately verified test profile. When an update changes the match, withhold the isolated candidate and repeat qualification. The original app keeps its usual launch path.
+
+For a managed Windows pilot, retain the exact signed MSIX, license where required, dependencies, candidate, and the corresponding test snapshot. Rehearse rollback in a disposable Windows guest using that matching snapshot. The Store's consumer pause is temporary and global. WinGet pins govern WinGet. OpenAI's managed updater setting covers the app's own updater; Store and Intune deployments require separate coordination. [Store updates](https://support.microsoft.com/en-us/accounts-billing/get-updates-for-apps-and-games-in-microsoft-store) · [WinGet pins](https://learn.microsoft.com/en-us/windows/package-manager/winget/pinning) · [OpenAI update policy](https://learn.chatgpt.com/docs/enterprise/manage-app-updates) · [Offline Windows deployment](https://learn.chatgpt.com/docs/enterprise/windows-deployment)
