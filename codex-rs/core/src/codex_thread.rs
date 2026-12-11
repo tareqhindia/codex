@@ -522,18 +522,130 @@ impl CodexThread {
     /// Retire a provider runtime and confirm its durable history closed before replacement.
     pub async fn shutdown_provider_runtime(&self, only_if_idle: bool) -> CodexResult<bool> {
         let (reply, outcome) = oneshot::channel();
-        self.submit(Op::ShutdownProviderRuntime {
-            only_if_idle,
-            reply,
-        })
-        .await?;
-        let outcome = outcome
+        let outcome = match self
+            .submit(Op::ShutdownProviderRuntime {
+                only_if_idle,
+                reply,
+            })
             .await
-            .map_err(|_| CodexErr::Fatal("provider runtime shutdown reply was lost".to_string()))?;
+        {
+            Ok(_) => outcome.await.unwrap_or_else(|_| {
+                Err(CodexErr::Fatal(
+                    "provider runtime shutdown reply was lost".into(),
+                ))
+            }),
+            Err(error) => Err(error),
+        };
         if !matches!(outcome, Ok(false)) {
             self.wait_until_terminated().await;
         }
         outcome
+    }
+
+    /// Installs the host's last synchronous policy check on the staged runtime.
+    pub fn authorize_provider_replacement(
+        &self,
+        check: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> CodexResult<()> {
+        self.session
+            .staged_provider_runtime()
+            .ok_or_else(|| CodexErr::Fatal("expected a staged provider runtime".into()))?
+            .authorize(check)
+    }
+
+    /// Whether Core locally admitted the originating call, including when a later
+    /// host service-tier acknowledgment reported an error.
+    pub fn provider_replacement_admitted(&self) -> bool {
+        self.session
+            .staged_provider_runtime()
+            .is_some_and(|replacement| replacement.is_admitted())
+    }
+
+    /// Reinstates a retired route after the host has verified its owner and policy.
+    pub fn admit_provider_rollback(&self) -> CodexResult<()> {
+        if self
+            .session
+            .staged_provider_runtime()
+            .is_some_and(|replacement| replacement.admit())
+        {
+            Ok(())
+        } else {
+            Err(CodexErr::InvalidRequest(
+                "provider rollback authorization changed; retry".into(),
+            ))
+        }
+    }
+
+    /// During publication Core lifecycle can look up the runtime, while client
+    /// operations must continue waiting for its first admitted operation to be released.
+    pub fn provider_replacement_is_pending(&self) -> bool {
+        self.session.staged_provider_runtime().is_some()
+    }
+
+    /// Checks the same owner and managed policy used at native admission.
+    pub fn provider_replacement_authorized(&self) -> bool {
+        self.thread_extension_data()
+            .get::<crate::session::provider_replacement::ProviderReplacement>()
+            .is_some_and(|replacement| replacement.is_authorized())
+    }
+
+    /// Runs native resume lifecycle after admission and before the host releases the turn.
+    pub async fn prepare_provider_replacement_publication(&self) -> CodexResult<()> {
+        let replacement = self
+            .session
+            .staged_provider_runtime()
+            .filter(|replacement| replacement.is_admitted() && replacement.is_authorized())
+            .ok_or_else(|| {
+                CodexErr::InvalidRequest("provider selection authorization changed; retry".into())
+            })?;
+        // Native ready hooks look up the now-durable thread. Keep generation gated
+        // until those hooks complete and the authorization is checked again.
+        replacement
+            .visible
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.emit_thread_ready_lifecycle().await;
+        self.emit_thread_resume_lifecycle().await;
+        let tier = self.session.lock_pending_service_tier().await;
+        if !replacement.is_authorized() {
+            replacement
+                .visible
+                .store(false, std::sync::atomic::Ordering::Release);
+            return Err(CodexErr::InvalidRequest(
+                "provider selection authorization changed; retry".into(),
+            ));
+        }
+        if let Some((mut state, update)) = tier {
+            state.service_tier_acceptance =
+                crate::agent::host::propagate_config_update(&self.session, update);
+            state.shared_service_tier_pending = false;
+        }
+        Ok(())
+    }
+
+    /// Releases admitted work after the host checkpoints and announces the route.
+    pub fn publish_provider_replacement(&self) -> CodexResult<()> {
+        let replacement = self
+            .session
+            .staged_provider_runtime()
+            .filter(|replacement| {
+                replacement.is_admitted()
+                    && replacement
+                        .visible
+                        .load(std::sync::atomic::Ordering::Acquire)
+            })
+            .ok_or_else(|| {
+                CodexErr::Fatal("expected a prepared and admitted provider runtime".into())
+            })?;
+        if !replacement.is_authorized() {
+            replacement
+                .visible
+                .store(false, std::sync::atomic::Ordering::Release);
+            return Err(CodexErr::InvalidRequest(
+                "provider selection authorization changed; retry".into(),
+            ));
+        }
+        self.session.release_provider_replacement(&replacement);
+        Ok(())
     }
 
     /// Wait until the underlying session loop has terminated.

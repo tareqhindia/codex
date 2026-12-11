@@ -80,12 +80,23 @@ pub(super) async fn update(
     session: &Session,
     overrides: impl Into<WithTurnExtensionData<ThreadSettingsOverrides>>,
     reply_requested: bool,
-) -> ConstraintResult<SessionSettingsCommit> {
+) -> Result<SessionSettingsCommit, String> {
     let mut updates = prepare_update(overrides, &session.services.selected_capability_roots);
     updates.persist_effort = updates.step_settings.effort.is_some()
         || updates.step_settings.collaboration_mode.is_some();
     updates.host_acceptance_in_reply = reply_requested;
-    let commit = session.update_settings(updates).await?;
+    let commit = if let Some(replacement) = session.staged_provider_runtime() {
+        session
+            .update_settings_if(updates, |_, _| replacement.admit())
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "provider selection authorization changed; retry".to_string())?
+    } else {
+        session
+            .update_settings(updates)
+            .await
+            .map_err(|error| error.to_string())?
+    };
     let active_turn = session.active_turn.lock().await;
     // A registered running task retains its lineage so it can be recovered after a daemon
     // restart. Reservations and finishing turns have no interrupted work to continue.
@@ -186,6 +197,11 @@ pub(super) async fn emit_applied(
     submission_id: String,
     snapshot: ThreadSettingsSnapshot,
 ) {
+    // Staged settings can precede a turn's final admission. The host checkpoints and
+    // announces the accepted settings once it receives the native result.
+    if session.staged_provider_runtime().is_some() {
+        return;
+    }
     let msg = EventMsg::ThreadSettingsApplied(ThreadSettingsAppliedEvent {
         thread_id: Some(session.thread_id()),
         thread_settings: snapshot,

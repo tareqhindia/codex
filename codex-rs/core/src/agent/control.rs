@@ -298,7 +298,9 @@ impl LocalAgentControl {
         let (thread, guard) = {
             // Choose the loaded submission queue or the eviction mailbox while reload is fenced.
             let threads = state.threads.read().await;
-            let thread = threads.get(&agent_id);
+            let registered = threads.get(&agent_id);
+            let thread =
+                registered.filter(|thread| thread.session.staged_provider_runtime().is_none());
             let guard = thread
                 .filter(|_| terminal_result)
                 .and_then(|thread| Arc::clone(&thread.residency_gate).try_read_owned().ok());
@@ -309,7 +311,7 @@ impl LocalAgentControl {
                 let _membership = (!terminal_result)
                     .then(|| self.runtime.admit_start())
                     .transpose()?;
-                if thread.is_none() {
+                if registered.is_none() {
                     self.runtime.ensure_agent_known(agent_id)?;
                 }
                 let submission_id = Uuid::now_v7().to_string();

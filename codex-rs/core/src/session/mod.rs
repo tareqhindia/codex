@@ -300,6 +300,7 @@ mod sampling_interrupt;
 mod worker_stop;
 pub(crate) use sampling_interrupt::SamplingInterrupt;
 pub(crate) mod command_approval;
+pub(crate) mod provider_replacement;
 #[allow(clippy::module_inception)]
 pub(crate) mod session;
 pub(crate) mod startup_prewarm;
@@ -1996,7 +1997,9 @@ impl Session {
                     _ => None,
                 });
                 // Persist changed effective settings even when no turn follows the resume.
-                if persisted_settings != Some(&current_settings) {
+                if self.staged_provider_runtime().is_none()
+                    && persisted_settings != Some(&current_settings)
+                {
                     self.persist_rollout_items(&[RolloutItem::EventMsg(
                         EventMsg::ThreadSettingsApplied(ThreadSettingsAppliedEvent {
                             thread_id: Some(thread_id),
@@ -2402,9 +2405,24 @@ impl Session {
                     .as_ref()
                     .and_then(futures::future::Shared::peek)
                     .is_some_and(Result::is_err);
-            if (root_service_tier_changed || retry_failed_handoff)
-                && !state.shared_service_tier_pending
+            let replacement = self.staged_provider_runtime();
+            if root_service_tier_changed
+                && replacement
+                    .as_ref()
+                    .is_some_and(|replacement| !replacement.is_admitted())
             {
+                state.shared_service_tier_pending = true;
+            }
+            let admitted_tier_update = state.shared_service_tier_pending
+                && explicit_service_tier
+                && replacement
+                    .as_ref()
+                    .is_some_and(|replacement| replacement.is_admitted());
+            if ((root_service_tier_changed || retry_failed_handoff)
+                && !state.shared_service_tier_pending)
+                || admitted_tier_update
+            {
+                state.shared_service_tier_pending = false;
                 state.service_tier_acceptance = crate::agent::host::propagate_config_update(
                     self,
                     AgentConfigUpdate::ServiceTier(

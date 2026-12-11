@@ -1424,6 +1424,9 @@ impl ThreadManager {
         let thread = threads
             .get(&thread_id)
             .ok_or(CodexErr::ThreadNotFound(thread_id))?;
+        if thread.session.provider_runtime_hidden() {
+            return Err(CodexErr::ThreadNotFound(thread_id));
+        }
         let extension = thread.thread_extension_data().get::<T>();
         if extension.as_deref().is_some_and(matches) {
             Ok(Arc::clone(thread))
@@ -1774,6 +1777,53 @@ impl ThreadManager {
         parent_trace: Option<W3cTraceContext>,
         client_mcp_extensions: ClientMcpExtensions,
     ) -> CodexResult<NewThread> {
+        self.resume_thread_with_history_inner(
+            config,
+            initial_history,
+            auth_manager,
+            parent_trace,
+            client_mcp_extensions,
+            ExtensionDataInit::default(),
+        )
+        .await
+    }
+
+    /// Acquire the exact resumed runtime without exposing its route or starting work.
+    pub async fn resume_thread_for_provider_replacement(
+        &self,
+        config: Config,
+        initial_history: InitialHistory,
+        auth_manager: Arc<AuthManager>,
+        parent_trace: Option<W3cTraceContext>,
+        client_mcp_extensions: ClientMcpExtensions,
+    ) -> CodexResult<NewThread> {
+        if !matches!(&initial_history, InitialHistory::Resumed(_)) {
+            return Err(CodexErr::InvalidRequest(
+                "provider replacement requires stored thread history".into(),
+            ));
+        }
+        let mut extensions = ExtensionDataInit::default();
+        extensions.insert(crate::session::provider_replacement::ProviderReplacement::default());
+        self.resume_thread_with_history_inner(
+            config,
+            initial_history,
+            auth_manager,
+            parent_trace,
+            client_mcp_extensions,
+            extensions,
+        )
+        .await
+    }
+
+    async fn resume_thread_with_history_inner(
+        &self,
+        config: Config,
+        initial_history: InitialHistory,
+        auth_manager: Arc<AuthManager>,
+        parent_trace: Option<W3cTraceContext>,
+        client_mcp_extensions: ClientMcpExtensions,
+        thread_extension_init: ExtensionDataInit,
+    ) -> CodexResult<NewThread> {
         let agent_control = self.agent_control_for_config(&config);
         let (session_source, thread_source) = initial_history
             .get_resumed_session_sources()
@@ -1784,6 +1834,7 @@ impl ThreadManager {
             thread_source,
             parent_trace,
             client_mcp_extensions,
+            thread_extension_init,
             ..StartThreadOptions::new(config)
         };
         self.state
@@ -2238,7 +2289,8 @@ impl ThreadManagerState {
             .await
             .iter()
             .filter_map(|(thread_id, thread)| {
-                (!thread.session_source.is_internal()).then_some(*thread_id)
+                (!thread.session_source.is_internal() && !thread.session.provider_runtime_hidden())
+                    .then_some(*thread_id)
             })
             .collect()
     }
@@ -2268,7 +2320,12 @@ impl ThreadManagerState {
     pub(crate) async fn get_thread(&self, thread_id: ThreadId) -> CodexResult<Arc<CodexThread>> {
         let threads = self.threads.read().await;
         match threads.get(&thread_id) {
-            Some(thread) if !thread.session_source.is_internal() => Ok(thread.clone()),
+            Some(thread)
+                if !thread.session_source.is_internal()
+                    && !thread.session.provider_runtime_hidden() =>
+            {
+                Ok(thread.clone())
+            }
             Some(_) | None => Err(CodexErr::ThreadNotFound(thread_id)),
         }
     }
@@ -2891,6 +2948,9 @@ impl ThreadManagerState {
                 "reserved thread ID cannot be used when resuming a thread".to_string(),
             ));
         }
+        let provider_replacement = thread_extension_init
+            .get::<crate::session::provider_replacement::ProviderReplacement>()
+            .is_some();
         if let InitialHistory::Resumed(resumed) = &initial_history {
             let mut threads = self.threads.write().await;
             if let Some(thread) = threads.get(&resumed.conversation_id).cloned() {
@@ -2902,6 +2962,12 @@ impl ThreadManagerState {
                     })
                 {
                     return Err(CodexErr::ThreadNotFound(resumed.conversation_id));
+                }
+                if provider_replacement || thread.session.staged_provider_runtime().is_some() {
+                    return Err(CodexErr::InvalidRequest(format!(
+                        "thread {} already has a runtime during provider replacement",
+                        resumed.conversation_id
+                    )));
                 }
                 if thread.is_running() {
                     // The parent's pool still owns this runtime and its rollout writer.
@@ -3341,7 +3407,7 @@ impl ThreadManagerState {
                 return Err(error);
             }
         };
-        if matches!(ready_notification, ThreadReadyNotification::Emit) {
+        if !provider_replacement && matches!(ready_notification, ThreadReadyNotification::Emit) {
             new_thread.thread.emit_thread_ready_lifecycle().await;
         }
         for reason in std::mem::take(
@@ -3354,7 +3420,7 @@ impl ThreadManagerState {
                 .session
                 .request_mcp_runtime_refresh(reason);
         }
-        if is_resumed_thread {
+        if is_resumed_thread && !provider_replacement {
             new_thread.thread.emit_thread_resume_lifecycle().await;
         }
         startup_state.release_membership();
@@ -3418,12 +3484,13 @@ impl ThreadManagerState {
                 startup_config = session.get_config().await;
                 session_configured.approvals_reviewer = startup_config.approvals_reviewer;
             }
-            let pending_service_tier = if self.agent_control_factory.is_some()
-                || matches!(
-                    &session.agent_runtime,
-                    crate::agent::host::AgentRuntimeServices::Host(services)
-                        if services.service_tier.is_some()
-                ) {
+            let pending_service_tier = if session.staged_provider_runtime().is_none()
+                && (self.agent_control_factory.is_some()
+                    || matches!(
+                        &session.agent_runtime,
+                        crate::agent::host::AgentRuntimeServices::Host(services)
+                            if services.service_tier.is_some()
+                    )) {
                 session.lock_pending_service_tier().await
             } else {
                 None

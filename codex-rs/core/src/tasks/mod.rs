@@ -373,6 +373,8 @@ impl Session {
         )
         .await;
 
+        let provider_replacement = self.staged_provider_runtime();
+        let host_admission = self.host_turn_admission();
         let mut active = self.active_turn.lock().await;
         // Shutdown closes registration before taking this same lock to abort active work.
         if self.turn_starts_closed() {
@@ -399,6 +401,16 @@ impl Session {
             };
         };
         debug_assert!(turn.task.is_none());
+        if let Some(replacement) = &provider_replacement
+            && (host_admission.is_some() || !replacement.admit())
+        {
+            // Only the in-process host stages provider replacements. An external host
+            // has a separate asynchronous permit and cannot use this admission path.
+            *active = None;
+            return TurnInputSubmission::NotSubmitted {
+                reason: NotSubmittedReason::Superseded,
+            };
+        }
         // Keep mail in its queue until a task owns it. Suspension can save it if it wins this lock.
         let (pending_items, _) = self.input_queue.drain_mailbox_input_items().await;
         self.input_queue
@@ -420,7 +432,6 @@ impl Session {
                 .turn_timing_state
                 .bind_milestone_watches(&watches);
         }
-        let host_admission = self.host_turn_admission();
         let (agent_execution_guard, task_input) = match &host_admission {
             Some(_) => {
                 turn_context.park_initial_input(input);
@@ -463,6 +474,15 @@ impl Session {
         let storage_originator = AuthStorageOriginator::from_client_name(&turn_context.originator);
         let span_link = codex_otel::SpanLink::capture(&task_span);
         let task_future = async move {
+            if let Some(replacement) = provider_replacement {
+                tokio::select! {
+                    () = replacement.published.cancelled() => {}
+                    () = task_cancellation_token.cancelled() => {
+                        done_clone.notify_waiters();
+                        return;
+                    }
+                }
+            }
             let ctx_for_finish = Arc::clone(&ctx);
             let mut _tool_result_capture = None;
             let mut task_result = async {

@@ -283,6 +283,7 @@ try {
             'experimental_precomputed_exports_match_generated'
             'provider_selection'
             'provider_selection_external_'
+            'suite::agent_websocket::pending_host_tier_settings_reply_does_not_block_interrupt'
             'turn_guard'
             'external_model'
             'compact'
@@ -312,6 +313,21 @@ try {
         foreach ($gate in $gates) {
             if (-not ($names | Select-String -SimpleMatch $gate -Quiet)) {
                 throw "No matching test for $gate."
+            }
+        }
+        $transactionTests = @(
+            'suite::v2::thread_settings_update::provider_selection_integration::provider_selection_turn_commits_with_native_settings'
+            'suite::v2::thread_settings_update::provider_selection_integration::provider_selection_native_rejection_keeps_cold_route'
+            'request_processors::thread_lifecycle::listener_shutdown_tests::provider_selection_rejected_after_registration::policy_permits_rollback'
+            'request_processors::thread_lifecycle::listener_shutdown_tests::provider_selection_rejected_after_registration::policy_denies_rollback'
+            'request_processors::thread_lifecycle::listener_shutdown_tests::provider_selection_rejected_after_registration::owner_changes'
+            'request_processors::thread_lifecycle::listener_shutdown_tests::provider_selection_rejected_after_registration::policy_changes_after_admission'
+            'suite::turn_input_submission::provider_selection_idle_fence_keeps_the_admitted_turn'
+            'suite::turn_input_submission::provider_selection_propagates_persistence_close_failure'
+        )
+        foreach ($name in $transactionTests) {
+            if ($names -cnotcontains $name) {
+                throw "Provider transaction acceptance case was not selected: $name."
             }
         }
         cargo build --locked -j $compileWorkers --target $target -p codex-code-mode-host --bin codex-code-mode-host

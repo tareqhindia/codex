@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context;
 use codex_app_server_protocol::ModelListResponse;
 use codex_app_server_protocol::ThreadCompactStartParams;
 use codex_app_server_protocol::ThreadCompactStartResponse;
@@ -620,4 +621,198 @@ async fn provider_selection_rejects_active_turn_without_losing_work() -> Result<
     assert_eq!(read.thread.model_provider, "xingchi");
     assert!(serde_json::to_string(&read)?.contains("completed original work"));
     Ok(())
+}
+
+#[tokio::test]
+async fn provider_selection_turn_commits_with_native_settings() -> Result<()> {
+    let original = fixture_server("xingchi").await;
+    let alternate = fixture_server("omniai").await;
+    let home = TempDir::new()?;
+    write_provider_transaction_config(&home, &original, &alternate)?;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized_with_timeout(WAIT)
+        .await?;
+    let thread = start_thread(&mut mcp).await?.thread;
+    let seed = "provider transaction seed";
+    let accepted = "admitted alongside the switch";
+    let id = mcp
+        .send_raw_request(
+            "turn/start",
+            Some(transaction_turn(&thread.id, seed, "mock-model", "never")),
+        )
+        .await?;
+    let _: TurnStartResponse = timeout(WAIT, mcp.read_response(id)).await??;
+    completed(&mut mcp).await?;
+
+    let id = mcp
+        .send_raw_request(
+            "turn/start",
+            Some(transaction_turn(
+                &thread.id,
+                accepted,
+                "codex-provider:omniai:mock-model",
+                "on-request",
+            )),
+        )
+        .await?;
+    let response: TurnStartResponse = timeout(WAIT, mcp.read_response(id)).await??;
+    completed(&mut mcp).await?;
+    let active = read_provider_transaction_thread(&mut mcp, &thread.id).await?;
+    assert_eq!(active.thread.model_provider, "omniai");
+    assert_eq!(active.thread.turns.len(), 2);
+    assert_eq!(active.thread.turns[1].id, response.turn.id);
+    let observed = alternate
+        .received_requests()
+        .await
+        .context("request recording enabled")?;
+    let posts = observed
+        .iter()
+        .filter(|request| request.method == "POST" && request.url.path() == "/v1/responses")
+        .collect::<Vec<_>>();
+    assert_eq!(posts.len(), 1);
+    let body: Value = posts[0].body_json()?;
+    assert_eq!(body["model"], "mock-model");
+    let input = serde_json::to_string(&body["input"])?;
+    assert!(input.contains(seed));
+    assert!(input.contains(accepted));
+
+    let cold = cold_resume_provider_transaction(mcp, &home, &thread.id).await?;
+    assert_eq!(cold.thread.id, thread.id);
+    assert_eq!(cold.thread.model_provider, "omniai");
+    assert_eq!(cold.model, "mock-model");
+    assert_eq!(
+        serde_json::to_value(cold.approval_policy)?,
+        json!("on-request")
+    );
+    assert_eq!(cold.thread.turns.len(), 2);
+    assert_eq!(cold.thread.turns[1].id, response.turn.id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_selection_native_rejection_keeps_cold_route() -> Result<()> {
+    let original = fixture_server("xingchi").await;
+    let alternate = fixture_server("omniai").await;
+    let home = TempDir::new()?;
+    write_provider_transaction_config(&home, &original, &alternate)?;
+    std::fs::write(
+        home.path().join("requirements.toml"),
+        "allowed_approval_policies = ['never']\n",
+    )?;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized_with_timeout(WAIT)
+        .await?;
+    let thread = start_thread(&mut mcp).await?.thread;
+    start_text_turn(&mut mcp, thread.id.clone()).await?;
+    completed(&mut mcp).await?;
+    let before = read_provider_transaction_thread(&mut mcp, &thread.id).await?;
+
+    let selector = "codex-provider:omniai:mock-model";
+    for (method, params) in [
+        (
+            "turn/start",
+            transaction_turn(&thread.id, "discard this input", selector, "on-request"),
+        ),
+        (
+            "thread/settings/update",
+            json!({
+                "threadId": thread.id, "model": selector, "approvalPolicy": "on-request",
+            }),
+        ),
+    ] {
+        let id = mcp.send_raw_request(method, Some(params)).await?;
+        let error = timeout(
+            WAIT,
+            mcp.read_stream_until_error_message(RequestId::Integer(id)),
+        )
+        .await??;
+        assert!(error.error.message.contains("approval_policy"), "{error:?}");
+        let after = read_provider_transaction_thread(&mut mcp, &thread.id).await?;
+        assert_eq!(after.thread.id, thread.id);
+        assert_eq!(after.thread.model_provider, "xingchi");
+        assert_eq!(after.thread.turns, before.thread.turns);
+    }
+    assert!(
+        alternate
+            .received_requests()
+            .await
+            .context("request recording enabled")?
+            .iter()
+            .all(|request| request.method != "POST")
+    );
+    let cold = cold_resume_provider_transaction(mcp, &home, &thread.id).await?;
+    assert_eq!(cold.thread.id, thread.id);
+    assert_eq!(cold.thread.model_provider, "xingchi");
+    assert_eq!(cold.thread.turns, before.thread.turns);
+    Ok(())
+}
+
+fn write_provider_transaction_config(
+    home: &TempDir,
+    original: &MockServer,
+    alternate: &MockServer,
+) -> Result<()> {
+    MockResponsesConfig::new(&original.uri())
+        .with_model_provider("xingchi")
+        .with_provider_name("xingchi")
+        .with_provider_config("experimental_bearer_token = 'fixture-xingchi'")
+        .with_extra_config(&format!(
+            "[model_providers.omniai]\nname = 'omniai'\nbase_url = '{}/v1'\nwire_api = 'responses'\nexperimental_bearer_token = 'fixture-omniai'",
+            alternate.uri()
+        ))
+        .write(home.path())?;
+    write_models_cache(home.path())?;
+    Ok(())
+}
+
+fn transaction_turn(thread_id: &str, text: &str, model: &str, approval_policy: &str) -> Value {
+    json!({
+        "threadId": thread_id,
+        "input": [{"type":"text", "text":text, "textElements":[]}],
+        "model": model,
+        "approvalPolicy": approval_policy,
+    })
+}
+
+async fn read_provider_transaction_thread(
+    mcp: &mut TestAppServer,
+    thread_id: &str,
+) -> Result<ThreadReadResponse> {
+    let id = mcp
+        .send_thread_read_request(ThreadReadParams {
+            thread_id: thread_id.to_owned(),
+            include_turns: true,
+        })
+        .await?;
+    Ok(timeout(WAIT, mcp.read_response(id)).await??)
+}
+
+async fn cold_resume_provider_transaction(
+    mut mcp: TestAppServer,
+    home: &TempDir,
+    thread_id: &str,
+) -> Result<ThreadResumeResponse> {
+    assert!(mcp.shutdown_gracefully().await?.success());
+    drop(mcp);
+    let mut restarted = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized_with_timeout(WAIT)
+        .await?;
+    let id = restarted
+        .send_thread_resume_request(ThreadResumeParams {
+            thread_id: thread_id.to_owned(),
+            ..Default::default()
+        })
+        .await?;
+    let mut response: ThreadResumeResponse = timeout(WAIT, restarted.read_response(id)).await??;
+    let verified = read_provider_transaction_thread(&mut restarted, thread_id).await?;
+    assert_eq!(
+        response.thread.model_provider,
+        verified.thread.model_provider
+    );
+    response.thread = verified.thread;
+    assert!(restarted.shutdown_gracefully().await?.success());
+    Ok(response)
 }

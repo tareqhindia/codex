@@ -2336,3 +2336,80 @@ async fn tool_output_retention_is_submission_metadata() -> anyhow::Result<()> {
     server.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn provider_selection_idle_fence_keeps_the_admitted_turn() -> anyhow::Result<()> {
+    let (release, response_gate) = oneshot::channel();
+    let (server, _) = start_streaming_sse_server(vec![vec![StreamingSseChunk {
+        gate: Some(response_gate),
+        body: responses::sse_completed("finish original turn"),
+    }]])
+    .await;
+    let mut extensions = ExtensionRegistryBuilder::new();
+    extensions.thread_lifecycle_contributor(Arc::new(ThreadIdle));
+    let test = test_codex()
+        .with_extensions(Arc::new(extensions.build()))
+        .build_with_streaming_server(&server)
+        .await?;
+    let started = test
+        .codex
+        .start_or_steer_turn(user_message_request("started before retire"))
+        .await?;
+    assert!(matches!(started, TurnInputSubmission::Started { .. }));
+    assert!(
+        !timeout(
+            Duration::from_secs(30),
+            test.codex.shutdown_provider_runtime(/*only_if_idle*/ true)
+        )
+        .await??
+    );
+    release
+        .send(())
+        .expect("the admitted turn kept its response stream");
+    timeout(
+        Duration::from_secs(30),
+        wait_for_successful_turn(&test.codex),
+    )
+    .await?;
+    ThreadIdle::wait(&test.codex).await;
+    assert!(
+        timeout(
+            Duration::from_secs(30),
+            test.codex.shutdown_provider_runtime(/*only_if_idle*/ true)
+        )
+        .await??
+    );
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_selection_propagates_persistence_close_failure() -> anyhow::Result<()> {
+    let server = responses::start_mock_server().await;
+    responses::mount_sse_once(&server, responses::sse_completed("seed")).await;
+    let mut extensions = ExtensionRegistryBuilder::new();
+    extensions.thread_lifecycle_contributor(Arc::new(ThreadIdle));
+    let test = test_codex()
+        .with_extensions(Arc::new(extensions.build()))
+        .build_with_auto_env(&server)
+        .await?;
+    test.submit_text_turn("durable history").await?;
+    ThreadIdle::wait(&test.codex).await;
+    // Closing the actual local writer first makes the runtime's subsequent close fail
+    // deterministically, while allowing it to finish its ordinary session shutdown.
+    test.thread_store
+        .shutdown_thread(test.session_configured.thread_id)
+        .await?;
+    let error = timeout(
+        Duration::from_secs(30),
+        test.codex.shutdown_provider_runtime(/*only_if_idle*/ true),
+    )
+    .await?
+    .expect_err("persistence closure cannot be reported as successful retirement");
+    assert_eq!(
+        error.to_string(),
+        "Fatal error: failed to close thread persistence"
+    );
+    assert!(test.codex.has_shutdown_status());
+    Ok(())
+}

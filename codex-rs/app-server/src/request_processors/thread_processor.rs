@@ -180,6 +180,7 @@ struct ReloadedThreadRuntime {
     rollout_path: PathBuf,
 }
 
+#[derive(Clone)]
 struct ProviderSelectionOwner {
     changes: watch::Receiver<codex_login::AuthChangeState>,
     generation: u64,
@@ -637,8 +638,8 @@ enum RunningThreadResumeResult {
 }
 
 impl ThreadRequestProcessor {
-    /// Change the idle runtime's transport while keeping the stored thread and its listeners.
-    /// The caller holds the exclusive thread list permit until its next operation is submitted.
+    /// Admit the native operation on a staged runtime before publishing its provider route.
+    /// The caller holds the exclusive thread-list permit through completion or rollback.
     pub(crate) async fn select_provider_model(
         &self,
         request_id: &ConnectionRequestId,
@@ -647,7 +648,7 @@ impl ThreadRequestProcessor {
         model: &str,
         client_info: (Option<String>, Option<String>),
         turn_processor: &TurnRequestProcessor,
-    ) -> Result<(), JSONRPCErrorError> {
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         let owner = ProviderSelectionOwner::capture(&self.auth_manager);
         let (thread_id, thread) = self.load_thread(request.thread_id()).await?;
         ensure_direct_input_allowed(thread.as_ref()).await?;
@@ -659,7 +660,15 @@ impl ThreadRequestProcessor {
                 .check_thread_model_provider(&current)
                 .await
                 .map_err(|err| config_load_error(&err))?;
-            return owner.check();
+            owner.check()?;
+            return turn_processor
+                .run_provider_selection(
+                    request_id,
+                    request,
+                    client_info,
+                    /*staged_runtime*/ None,
+                )
+                .await;
         }
         if thread.has_active_turn().await {
             return Err(invalid_request(
@@ -717,7 +726,14 @@ impl ThreadRequestProcessor {
         owner.check()?;
         let previous_listener_error = self
             .retire_provider_runtime(thread_id, &thread, /*only_if_idle*/ true)
-            .await?;
+            .await;
+        let previous_listener_error = match previous_listener_error {
+            Ok(error) => error,
+            Err(error) => {
+                self.clear_unloaded_provider_watch(thread_id).await;
+                return Err(error);
+            }
+        };
 
         // Shutdown drains accepted settings changes before they are captured.
         let previous_model = thread.config_snapshot().await.model;
@@ -733,11 +749,12 @@ impl ThreadRequestProcessor {
             client_mcp_extensions: client_mcp_extensions.clone(),
         };
         let mut registered = None;
-        let mut error = if let Some(error) = previous_listener_error {
-            error
-        } else {
-            let Err(error) = self
-                .start_provider_runtime(
+        let result = async {
+            if let Some(error) = previous_listener_error {
+                return Err(error);
+            }
+            let target = self
+                .stage_provider_runtime(
                     request_id,
                     thread_id,
                     replacement,
@@ -745,22 +762,88 @@ impl ThreadRequestProcessor {
                     &owner,
                     &mut registered,
                 )
+                .await?;
+            turn_processor
+                .run_provider_selection(
+                    request_id,
+                    request,
+                    client_info.clone(),
+                    Some((thread_id, &target)),
+                )
                 .await
-            else {
-                return Ok(());
-            };
-            error
-        };
+        }
+        .await;
+        if let Some(runtime) = registered.as_ref()
+            && runtime.thread.provider_replacement_admitted()
+        {
+            if let Err(mut error) = self
+                .publish_provider_runtime(thread_id, &runtime.thread, &owner)
+                .await
+            {
+                let retirement = self
+                    .retire_provider_runtime(
+                        thread_id,
+                        &runtime.thread,
+                        /*only_if_idle*/ false,
+                    )
+                    .await;
+                self.clear_unloaded_provider_watch(thread_id).await;
+                if retirement.is_ok() && owner.check().is_ok() {
+                    // A queued checkpoint can reach disk even when the flush reports an error.
+                    match self
+                        .read_stored_thread_for_resume(
+                            &thread_id.to_string(),
+                            /*path*/ None,
+                            /*include_history*/ false,
+                        )
+                        .await
+                    {
+                        Ok(stored) => {
+                            tracing::warn!(%thread_id, saved_provider = %stored.model_provider,
+                            "reconciled the stored route after an admitted provider replacement failed to publish")
+                        }
+                        Err(err) => tracing::warn!(%thread_id, error = %err.message,
+                            "could not reconcile the stored route after provider replacement"),
+                    }
+                }
+                if let Ok(Some(cleanup)) | Err(cleanup) = retirement {
+                    error
+                        .message
+                        .push_str(&format!("; runtime cleanup failed: {}", cleanup.message));
+                }
+                return Err(error);
+            }
+            if result.is_ok()
+                && matches!(request, ProviderSelectionRequest::TurnStart(params) if !params.input.is_empty())
+            {
+                turn_processor
+                    .start_turn_memories(thread_id, &runtime.thread)
+                    .await;
+            }
+            // Native settings can already be committed when the host tier handoff reports an error.
+            return result;
+        }
+        let mut error = owner
+            .check()
+            .err()
+            .or_else(|| result.err())
+            .unwrap_or_else(|| {
+                internal_error("provider replacement ended without admitting the native operation")
+            });
         if let Some(RegisteredThreadRuntime { id, thread }) = registered.take() {
-            let listener_error = self
+            let listener_error = match self
                 .retire_provider_runtime(id, &thread, /*only_if_idle*/ false)
                 .await
-                .map_err(|cleanup| {
-                    internal_error(format!(
+            {
+                Ok(listener_error) => listener_error,
+                Err(cleanup) => {
+                    self.clear_unloaded_provider_watch(id).await;
+                    return Err(internal_error(format!(
                         "provider replacement failed: {}; runtime cleanup failed: {}",
                         error.message, cleanup.message
-                    ))
-                })?;
+                    )));
+                }
+            };
             if let Some(listener_error) = listener_error {
                 error
                     .message
@@ -779,6 +862,7 @@ impl ThreadRequestProcessor {
                 .await
                 .is_err()
         {
+            self.clear_unloaded_provider_watch(thread_id).await;
             return Err(error);
         }
         let Ok(mut rollback_config) = self
@@ -786,9 +870,11 @@ impl ThreadRequestProcessor {
             .load_retained_session_provider(&current, &current.model_provider_id, &previous_model)
             .await
         else {
+            self.clear_unloaded_provider_watch(thread_id).await;
             return Err(error);
         };
         if rollback_config.model_provider != current.model_provider {
+            self.clear_unloaded_provider_watch(thread_id).await;
             return Err(error);
         }
         rollback_config.config_layer_stack = rollback_config
@@ -799,17 +885,25 @@ impl ThreadRequestProcessor {
             settings: previous_settings,
             client_mcp_extensions,
         };
-        if let Err(restore_error) = self
-            .start_provider_runtime(
-                request_id,
-                thread_id,
-                rollback,
-                client_info,
-                &owner,
-                &mut registered,
-            )
-            .await
-        {
+        let restored = async {
+            let thread = self
+                .stage_provider_runtime(
+                    request_id,
+                    thread_id,
+                    rollback,
+                    client_info,
+                    &owner,
+                    &mut registered,
+                )
+                .await?;
+            thread
+                .admit_provider_rollback()
+                .map_err(|err| invalid_request(err.to_string()))?;
+            self.publish_provider_runtime(thread_id, &thread, &owner)
+                .await
+        }
+        .await;
+        if let Err(restore_error) = restored {
             let mut message = format!(
                 "provider replacement failed: {}; previous runtime restore failed: {}",
                 error.message, restore_error.message
@@ -825,12 +919,21 @@ impl ThreadRequestProcessor {
                     }
                 }
             }
+            self.clear_unloaded_provider_watch(thread_id).await;
             return Err(internal_error(message));
         }
         Err(error)
     }
 
-    async fn start_provider_runtime(
+    async fn clear_unloaded_provider_watch(&self, thread_id: ThreadId) {
+        if self.thread_manager.get_thread(thread_id).await.is_err() {
+            self.thread_watch_manager
+                .remove_thread(&thread_id.to_string())
+                .await;
+        }
+    }
+
+    async fn stage_provider_runtime(
         &self,
         request_id: &ConnectionRequestId,
         thread_id: ThreadId,
@@ -838,7 +941,7 @@ impl ThreadRequestProcessor {
         client_info: (Option<String>, Option<String>),
         owner: &ProviderSelectionOwner,
         registered: &mut Option<RegisteredThreadRuntime>,
-    ) -> Result<(), JSONRPCErrorError> {
+    ) -> Result<Arc<CodexThread>, JSONRPCErrorError> {
         owner.check()?;
         self.config_manager
             .check_thread_model_provider(&snapshot.config)
@@ -855,21 +958,88 @@ impl ThreadRequestProcessor {
                 Some(registered),
             )
             .await?;
+        let config = reloaded.thread.config().await;
+        let (requirements, policy) = self
+            .config_manager
+            .load_managed_requirements_with_policy()
+            .await
+            .map_err(|err| config_load_error(&err))?;
+        ConfigManager::check_thread_model_provider_with_requirements(&config, &requirements)
+            .map_err(|err| config_load_error(&err))?;
+        if config.config_layer_stack.requirements_toml() != &requirements {
+            return Err(invalid_request(
+                "managed requirements changed while staging provider selection; retry",
+            ));
+        }
         owner.check()?;
-        let thread_state = self.thread_state_manager.thread_state(thread_id).await;
-        self.ensure_listener_task_running(thread_id, Arc::clone(&reloaded.thread), thread_state)
-            .await?;
+        let owner = owner.clone();
+        let manager = self.config_manager.clone();
+        let binding = config.config_layer_stack.guardian_policy_binding().cloned();
+        reloaded
+            .thread
+            .authorize_provider_replacement(move || {
+                owner.check().is_ok()
+                    && manager.provider_requirements_are_current(&requirements, &policy)
+                    && binding.as_ref().is_none_or(|binding| {
+                        binding.read().status
+                            == codex_config::CloudConfigBundleBindingStatus::Current
+                    })
+            })
+            .map_err(|err| internal_error(err.to_string()))?;
+        Ok(reloaded.thread)
+    }
+
+    async fn publish_provider_runtime(
+        &self,
+        thread_id: ThreadId,
+        thread: &Arc<CodexThread>,
+        owner: &ProviderSelectionOwner,
+    ) -> Result<(), JSONRPCErrorError> {
+        // There is a native commit now. A write may fail after the event was queued,
+        // so shutdown/rollback cannot safely treat a checkpoint error as rejection.
+        thread.checkpoint_thread_settings().await.map_err(|error| {
+            internal_error(format!(
+                "Core admitted the operation but could not flush its provider route: {error}"
+            ))
+        })?;
+        owner.check()?;
         self.config_manager
-            .check_thread_model_provider(reloaded.thread.config().await.as_ref())
+            .check_thread_model_provider(thread.config().await.as_ref())
             .await
             .map_err(|err| config_load_error(&err))?;
         owner.check()?;
+        thread
+            .prepare_provider_replacement_publication()
+            .await
+            .map_err(|error| invalid_request(error.to_string()))?;
+        let thread_state = self.thread_state_manager.thread_state(thread_id).await;
+        self.ensure_listener_task_running(thread_id, Arc::clone(thread), thread_state)
+            .await?;
         self.thread_watch_manager
             .upsert_thread(&thread_id.to_string())
             .await;
-        self.send_reloaded_thread_settings(thread_id, &reloaded.thread)
-            .await;
-        owner.check()
+        if let Some(notification) = thread_settings_updated_notification(thread_id, thread).await {
+            let subscribers = self
+                .thread_state_manager
+                .subscribed_connection_ids(thread_id)
+                .await;
+            if !self
+                .outgoing
+                .send_server_notification_to_connections_checked(
+                    &subscribers,
+                    ServerNotification::ThreadSettingsUpdated(notification),
+                    || thread.provider_replacement_authorized(),
+                )
+                .await
+            {
+                return Err(invalid_request(
+                    "provider selection authorization changed; retry",
+                ));
+            }
+        }
+        thread
+            .publish_provider_replacement()
+            .map_err(|error| invalid_request(error.to_string()))
     }
 
     async fn retire_provider_runtime(
@@ -886,26 +1056,20 @@ impl ThreadRequestProcessor {
                 .then(|| state.shutdown_drain.clone())
                 .flatten()
         };
-        let shutdown = async {
-            if !thread
-                .shutdown_provider_runtime(only_if_idle)
-                .await
-                .map_err(|err| {
-                    internal_error(format!("could not retire thread {thread_id}: {err}"))
-                })?
-            {
-                return Err(invalid_request(
-                    "wait for the active turn before switching providers",
-                ));
-            }
-            Ok::<_, JSONRPCErrorError>(())
-        };
+        let shutdown = thread.shutdown_provider_runtime(only_if_idle);
         tokio::pin!(shutdown);
-        if let Ok(result) = tokio::time::timeout(Duration::from_secs(10), &mut shutdown).await {
-            result?;
+        let shutdown_result = if let Ok(result) =
+            tokio::time::timeout(Duration::from_secs(10), &mut shutdown).await
+        {
+            result
         } else {
             tracing::warn!(%thread_id, "provider runtime shutdown is slow; waiting for the exact runtime to stop");
-            shutdown.await?;
+            shutdown.await
+        };
+        if matches!(shutdown_result, Ok(false)) {
+            return Err(invalid_request(
+                "wait for the active turn before switching providers",
+            ));
         }
         let drain_result = if let Some(mut drain) = drain {
             match tokio::time::timeout(Duration::from_secs(10), drain.wait_for(|drained| *drained))
@@ -928,16 +1092,24 @@ impl ThreadRequestProcessor {
             .thread_manager
             .remove_thread_if_matches(&thread_id, thread)
             .await;
-        if removed.is_some() {
-            self.outgoing
-                .cancel_requests_for_thread(thread_id, /*error*/ None)
-                .await;
-        }
         if removed.is_none() {
             return Err(internal_error(format!(
                 "thread {thread_id} was removed during provider selection"
             )));
         }
+        {
+            let mut state = thread_state.lock().await;
+            if state.listener_matches(thread) {
+                state.clear_listener();
+                self.thread_state_manager
+                    .unregister_listener_command_tx(thread_id);
+            }
+        }
+        self.outgoing
+            .cancel_requests_for_thread(thread_id, /*error*/ None)
+            .await;
+        shutdown_result
+            .map_err(|err| internal_error(format!("could not retire thread {thread_id}: {err}")))?;
         Ok(drain_result.err())
     }
 
@@ -1540,6 +1712,11 @@ impl ThreadRequestProcessor {
             .get_thread(thread_id)
             .await
             .map_err(|_| invalid_request(format!("thread not found: {thread_id}")))?;
+        if thread.provider_replacement_is_pending() {
+            return Err(invalid_request(format!(
+                "thread {thread_id} is completing provider selection; retry"
+            )));
+        }
 
         Ok((thread_id, thread))
     }
@@ -3009,22 +3186,35 @@ impl ThreadRequestProcessor {
             )
             .await?;
         let response_history = thread_history.clone();
+        let staging = registered.is_some();
+        let trace = self.request_trace_context(request_id).await;
+        let resumed = if staging {
+            self.thread_manager
+                .resume_thread_for_provider_replacement(
+                    config,
+                    thread_history,
+                    Arc::clone(&self.auth_manager),
+                    trace,
+                    client_mcp_extensions,
+                )
+                .await
+        } else {
+            self.thread_manager
+                .resume_thread_with_history(
+                    config,
+                    thread_history,
+                    Arc::clone(&self.auth_manager),
+                    trace,
+                    client_mcp_extensions,
+                )
+                .await
+        };
         let NewThread {
             thread_id: resumed_thread_id,
             thread: codex_thread,
             session_configured,
             ..
-        } = self
-            .thread_manager
-            .resume_thread_with_history(
-                config,
-                thread_history,
-                self.auth_manager.clone(),
-                self.request_trace_context(request_id).await,
-                client_mcp_extensions,
-            )
-            .await
-            .map_err(|err| internal_error(format!("error reloading thread: {err}")))?;
+        } = resumed.map_err(|err| internal_error(format!("error reloading thread: {err}")))?;
         if let Some(registered) = registered {
             *registered = Some(RegisteredThreadRuntime {
                 id: resumed_thread_id,
@@ -3044,15 +3234,18 @@ impl ThreadRequestProcessor {
                     "failed to restore thread settings after reload: {err}"
                 ))
             })?;
-        // Replace the resume-time checkpoint written from the original config.
-        codex_thread
-            .checkpoint_thread_settings()
-            .await
-            .map_err(|err| {
-                internal_error(format!(
-                    "failed to persist restored thread settings after reload: {err}"
-                ))
-            })?;
+        // Ordinary revert replaces the resume-time checkpoint immediately. A provider
+        // replacement checkpoints only after its originating operation is admitted.
+        if !staging {
+            codex_thread
+                .checkpoint_thread_settings()
+                .await
+                .map_err(|err| {
+                    internal_error(format!(
+                        "failed to persist restored thread settings after reload: {err}"
+                    ))
+                })?;
+        }
         Self::set_app_server_client_info(
             codex_thread.as_ref(),
             app_server_client_name,

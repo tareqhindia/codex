@@ -146,9 +146,26 @@ struct ThreadSettingsBuildParams {
     personality: Option<Personality>,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum ProviderSelectionRequest<'a> {
     TurnStart(&'a TurnStartParams),
     ThreadSettings(&'a ThreadSettingsUpdateParams),
+}
+
+#[derive(Clone, Copy)]
+enum ProviderOperation<'a> {
+    Native,
+    Preflight(&'a Config),
+    Staged(ThreadId, &'a Arc<CodexThread>),
+}
+
+impl ProviderOperation<'_> {
+    fn replacement_config(&self) -> Option<&Config> {
+        match self {
+            Self::Preflight(config) => Some(config),
+            Self::Native | Self::Staged(..) => None,
+        }
+    }
 }
 
 impl ProviderSelectionRequest<'_> {
@@ -207,7 +224,7 @@ impl TurnRequestProcessor {
             params,
             app_server_client_name,
             app_server_client_version,
-            /*replacement_config*/ None,
+            ProviderOperation::Native,
         )
         .await
         .map(|response| response.map(Into::into))
@@ -227,16 +244,50 @@ impl TurnRequestProcessor {
                     params.clone(),
                     /*app_server_client_name*/ None,
                     /*app_server_client_version*/ None,
-                    Some(target),
+                    ProviderOperation::Preflight(target),
                 )
                 .await?;
             }
             ProviderSelectionRequest::ThreadSettings(params) => {
-                self.thread_settings_update_inner(request_id, params.clone(), Some(target))
-                    .await?;
+                self.thread_settings_update_inner(
+                    request_id,
+                    params.clone(),
+                    ProviderOperation::Preflight(target),
+                )
+                .await?;
             }
         }
         Ok(())
+    }
+
+    pub(super) async fn run_provider_selection(
+        &self,
+        request_id: &ConnectionRequestId,
+        request: ProviderSelectionRequest<'_>,
+        client_info: (Option<String>, Option<String>),
+        staged_runtime: Option<(ThreadId, &Arc<CodexThread>)>,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        let operation = staged_runtime.map_or(ProviderOperation::Native, |(id, thread)| {
+            ProviderOperation::Staged(id, thread)
+        });
+        match request {
+            ProviderSelectionRequest::TurnStart(params) => {
+                Self::validate_turn_start_input(params)?;
+                self.turn_start_inner(
+                    request_id.clone(),
+                    params.clone(),
+                    client_info.0,
+                    client_info.1,
+                    operation,
+                )
+                .await
+                .map(|response| response.map(Into::into))
+            }
+            ProviderSelectionRequest::ThreadSettings(params) => self
+                .thread_settings_update_inner(request_id, params.clone(), operation)
+                .await
+                .map(|response| Some(response.into())),
+        }
     }
 
     pub(crate) async fn thread_guardian_review(
@@ -345,7 +396,7 @@ impl TurnRequestProcessor {
         request_id: &ConnectionRequestId,
         params: ThreadSettingsUpdateParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        self.thread_settings_update_inner(request_id, params, /*replacement_config*/ None)
+        self.thread_settings_update_inner(request_id, params, ProviderOperation::Native)
             .await
             .map(|response| Some(response.into()))
     }
@@ -564,6 +615,11 @@ impl TurnRequestProcessor {
             .get_thread(thread_id)
             .await
             .map_err(|_| invalid_request(format!("thread not found: {thread_id}")))?;
+        if thread.provider_replacement_is_pending() {
+            return Err(invalid_request(format!(
+                "thread {thread_id} is completing provider selection; retry"
+            )));
+        }
 
         Ok((thread_id, thread))
     }
@@ -698,14 +754,18 @@ impl TurnRequestProcessor {
         params: TurnStartParams,
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
-        replacement_config: Option<&Config>,
+        operation: ProviderOperation<'_>,
     ) -> Result<Option<TurnStartResponse>, JSONRPCErrorError> {
-        let (thread_id, thread) =
-            self.load_thread(&params.thread_id)
+        let replacement_config = operation.replacement_config();
+        let (thread_id, thread) = match operation {
+            ProviderOperation::Staged(id, thread) => (id, Arc::clone(thread)),
+            _ => self
+                .load_thread(&params.thread_id)
                 .await
                 .inspect_err(|error| {
                     self.track_error_response(&request_id, error, /*error_type*/ None);
-                })?;
+                })?,
+        };
         self.ensure_direct_input_allowed(&request_id, thread.as_ref())
             .await?;
         let config = thread.config().await;
@@ -901,6 +961,10 @@ impl TurnRequestProcessor {
             TurnInputSubmission::NotSubmitted { reason } => {
                 let error = if reason == NotSubmittedReason::ServerDraining {
                     crate::error_code::server_draining_error()
+                } else if matches!(operation, ProviderOperation::Staged(..))
+                    && !thread.provider_replacement_authorized()
+                {
+                    invalid_request("provider selection authorization changed; retry")
                 } else {
                     internal_error(format!("failed to submit turn input: {reason:?}"))
                 };
@@ -909,18 +973,8 @@ impl TurnRequestProcessor {
             }
         };
 
-        if turn_has_input && started {
-            let config_snapshot = thread.config_snapshot().await;
-            if config_snapshot.are_environments_configured() {
-                codex_memories_write::start_memories_startup_task(
-                    Arc::clone(&self.thread_manager),
-                    thread_id,
-                    Arc::clone(&thread),
-                    thread.config().await,
-                    config_snapshot.permission_profile,
-                    &config_snapshot.session_source,
-                );
-            }
+        if turn_has_input && started && matches!(operation, ProviderOperation::Native) {
+            self.start_turn_memories(thread_id, &thread).await;
         }
 
         self.outgoing
@@ -940,6 +994,20 @@ impl TurnRequestProcessor {
         };
 
         Ok(Some(TurnStartResponse { turn }))
+    }
+
+    pub(super) async fn start_turn_memories(&self, thread_id: ThreadId, thread: &Arc<CodexThread>) {
+        let config_snapshot = thread.config_snapshot().await;
+        if config_snapshot.are_environments_configured() {
+            codex_memories_write::start_memories_startup_task(
+                Arc::clone(&self.thread_manager),
+                thread_id,
+                Arc::clone(thread),
+                thread.config().await,
+                config_snapshot.permission_profile,
+                &config_snapshot.session_source,
+            );
+        }
     }
 
     async fn build_environment_override(
@@ -1223,9 +1291,13 @@ impl TurnRequestProcessor {
         &self,
         request_id: &ConnectionRequestId,
         params: ThreadSettingsUpdateParams,
-        replacement_config: Option<&Config>,
+        operation: ProviderOperation<'_>,
     ) -> Result<ThreadSettingsUpdateResponse, JSONRPCErrorError> {
-        let (_, thread) = self.load_thread(&params.thread_id).await?;
+        let replacement_config = operation.replacement_config();
+        let thread = match operation {
+            ProviderOperation::Staged(_, thread) => Arc::clone(thread),
+            _ => self.load_thread(&params.thread_id).await?.1,
+        };
         self.ensure_direct_input_allowed(request_id, thread.as_ref())
             .await?;
         let requirements = if let Some(config) = replacement_config {

@@ -44,6 +44,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::RwLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use tokio_util::sync::CancellationToken;
 use toml::Value as TomlValue;
 use tracing::instrument;
@@ -68,8 +70,15 @@ pub(crate) struct ConfigManager {
     local_network_policy: codex_http_client::NetworkPolicyController,
     network_policy_reload: Arc<tokio::sync::Semaphore>,
     network_policy_snapshot: Arc<RwLock<Option<Arc<ApplicationPolicySnapshot>>>>,
+    managed_requirements_observation: Arc<ManagedRequirementsObservation>,
     /// Captured before config loading so a reload also revokes pending startups.
     mcp_ema_cancellation: Arc<Mutex<EmaCancellationRoots>>,
+}
+
+#[derive(Default)]
+struct ManagedRequirementsObservation {
+    load_sequence: AtomicU64,
+    latest: RwLock<(u64, Option<ConfigRequirementsToml>)>,
 }
 
 #[derive(Default)]
@@ -128,6 +137,7 @@ impl ConfigManager {
             local_network_policy: Default::default(),
             network_policy_reload: Arc::new(tokio::sync::Semaphore::new(/*permits*/ 1)),
             network_policy_snapshot: Arc::default(),
+            managed_requirements_observation: Arc::default(),
             mcp_ema_cancellation: Arc::default(),
         }
     }
@@ -450,19 +460,59 @@ impl ConfigManager {
     pub(crate) async fn load_managed_requirements(
         &self,
     ) -> std::io::Result<ConfigRequirementsToml> {
-        let policy_load = self.refresh_application_network_policy().await?;
-        let requirements = load_managed_requirements_state(
-            LOCAL_FS.as_ref(),
-            &self.codex_home,
-            codex_config::ConfigLoadOptions {
-                loader_overrides: self.loader_overrides.clone(),
-                strict_config: self.strict_config,
-                cloud_config_bundle: policy_load.cloud_config.clone(),
-            },
-        )
-        .await?;
-        self.check_application_policy_load(&policy_load)?;
-        Ok(requirements)
+        self.load_managed_requirements_with_policy()
+            .await
+            .map(|(requirements, _)| requirements)
+    }
+
+    pub(crate) async fn load_managed_requirements_with_policy(
+        &self,
+    ) -> std::io::Result<(ConfigRequirementsToml, ApplicationPolicyLoad)> {
+        let sequence = self
+            .managed_requirements_observation
+            .load_sequence
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        let result = async {
+            let policy_load = self.refresh_application_network_policy().await?;
+            let requirements = load_managed_requirements_state(
+                LOCAL_FS.as_ref(),
+                &self.codex_home,
+                codex_config::ConfigLoadOptions {
+                    loader_overrides: self.loader_overrides.clone(),
+                    strict_config: self.strict_config,
+                    cloud_config_bundle: policy_load.cloud_config.clone(),
+                },
+            )
+            .await?;
+            self.check_application_policy_load(&policy_load)?;
+            Ok((requirements, policy_load))
+        }
+        .await;
+        // A slower load must not replace requirements already observed by a newer load.
+        if let Ok(mut latest) = self.managed_requirements_observation.latest.write()
+            && sequence > latest.0
+        {
+            latest.0 = sequence;
+            let requirements = result.as_ref().ok().map(|(requirements, _)| requirements);
+            if latest.1.as_ref() != requirements {
+                latest.1 = requirements.cloned();
+            }
+        }
+        result
+    }
+
+    pub(crate) fn provider_requirements_are_current(
+        &self,
+        requirements: &ConfigRequirementsToml,
+        policy: &ApplicationPolicyLoad,
+    ) -> bool {
+        self.check_application_policy_load(policy).is_ok()
+            && self
+                .managed_requirements_observation
+                .latest
+                .read()
+                .is_ok_and(|latest| latest.1.as_ref() == Some(requirements))
     }
 
     /// Checks the retained session route against current managed provider requirements.

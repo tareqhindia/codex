@@ -496,14 +496,15 @@ pub(super) async fn shutdown_session_runtime(sess: &Arc<Session>) {
     }
     // A draining host can reject an idle root's wake and then shut down normally.
     // Evicted workers must keep their mailbox for reload.
-    if runtime.suspension_root().is_some()
-        || sess
-            .input_queue
-            .has_mailbox_items_matching(|mail| {
-                mail.recipient.is_root()
-                    && mail.kind() == Some(AgentCommunicationKind::ParentMessage)
-            })
-            .await
+    if sess.staged_provider_runtime().is_none()
+        && (runtime.suspension_root().is_some()
+            || sess
+                .input_queue
+                .has_mailbox_items_matching(|mail| {
+                    mail.recipient.is_root()
+                        && mail.kind() == Some(AgentCommunicationKind::ParentMessage)
+                })
+                .await)
     {
         let pending: Vec<_> = sess
             .input_queue
@@ -588,7 +589,9 @@ pub(super) async fn shutdown_session_runtime(sess: &Arc<Session>) {
 
     writes.wait().await;
 
-    crate::hook_runtime::run_session_end_hooks(sess).await;
+    if sess.staged_provider_runtime().is_none() {
+        crate::hook_runtime::run_session_end_hooks(sess).await;
+    }
     emit_thread_stop_lifecycle(sess).await;
 }
 
@@ -756,7 +759,7 @@ pub(super) async fn submission_loop(
                     Some(updates) => updates.changed().await,
                     None => std::future::pending().await,
                 }
-            } => {
+            }, if sess.staged_provider_runtime().is_none() => {
                 if update.is_err() {
                     catalog_updates = None;
                 } else {

@@ -1041,6 +1041,30 @@ impl OutgoingMessageSender {
         true
     }
 
+    /// Sends a thread-scoped notification while its owner and policy remain current.
+    pub(crate) async fn send_server_notification_to_connections_checked(
+        &self,
+        connection_ids: &[ConnectionId],
+        notification: ServerNotification,
+        check: impl Fn() -> bool,
+    ) -> bool {
+        let message = timestamped_server_notification(notification);
+        for &connection_id in connection_ids {
+            let Ok(permit) = self.sender.reserve().await else {
+                break;
+            };
+            if !check() {
+                return false;
+            }
+            permit.send(OutgoingEnvelope::ToConnection {
+                connection_id,
+                message: message.clone(),
+                write_complete_tx: None,
+            });
+        }
+        check()
+    }
+
     pub(crate) async fn send_server_notification_to_connections(
         &self,
         connection_ids: &[ConnectionId],

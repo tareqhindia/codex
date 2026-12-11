@@ -2367,7 +2367,10 @@ impl Session {
             } else {
                 (super::startup_prewarm::PrewarmInput::Base, None)
             };
-            sess.schedule_startup_prewarm(input).await;
+            // A replacement may still be rejected by native turn admission.
+            if sess.staged_provider_runtime().is_none() {
+                sess.schedule_startup_prewarm(input).await;
+            }
             let session_start_source = match &initial_history {
                 InitialHistory::Forked(_) if forked_from_id.is_some() => {
                     codex_hooks::SessionStartSource::Fork

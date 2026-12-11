@@ -30,6 +30,7 @@ use codex_goal_extension::GoalService;
 use codex_login::AuthManager;
 use codex_protocol::user_input::UserInput;
 use codex_thread_store::PersistContext;
+use core_test_support::ThreadIdle;
 use core_test_support::responses;
 use core_test_support::test_codex::TestCodex;
 use core_test_support::test_codex::test_codex;
@@ -896,5 +897,437 @@ async fn revert_settles_interrupts_before_replacing_a_runtime() -> Result<()> {
     processor.thread_state_manager.clear_all_listeners().await;
     processor.skills_watcher.shutdown();
     collector.abort();
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum DuringProviderSelection {
+    PolicyAllowsRollback,
+    PolicyDeniesRollback,
+    OwnerChanges,
+    PolicyChangesAfterAdmission,
+}
+
+#[tokio::test]
+#[test_case(DuringProviderSelection::PolicyAllowsRollback; "policy permits rollback")]
+#[test_case(DuringProviderSelection::PolicyDeniesRollback; "policy denies rollback")]
+#[test_case(DuringProviderSelection::OwnerChanges; "owner changes")]
+#[test_case(DuringProviderSelection::PolicyChangesAfterAdmission; "policy changes after admission")]
+async fn provider_selection_rejected_after_registration(
+    change: DuringProviderSelection,
+) -> Result<()> {
+    use super::super::turn_processor::ProviderSelectionRequest;
+    use super::super::turn_processor::TurnRequestProcessor;
+    use codex_app_server_protocol::TurnStartParams;
+    use codex_config::CloudConfigBundleLoader;
+    use codex_config::LoaderOverrides;
+    use codex_config::test_support::CloudConfigBundleFixture;
+    use codex_config::types::AuthCredentialsStoreMode;
+    use codex_core::ThreadRegistration;
+    use codex_core::ThreadRegistrationReceipt;
+    use codex_core::TurnInputRequest;
+    use codex_core::TurnInputSubmission;
+    use codex_core::config::Config;
+    use codex_extension_api::ExtensionData;
+    use codex_extension_api::ExtensionFuture;
+    use codex_extension_api::ExtensionRegistryBuilder;
+    use codex_extension_api::ThreadLifecycleContributor;
+    use codex_extension_api::ThreadResumeInput;
+    use codex_extension_api::TurnLifecycleContributor;
+    use codex_extension_api::TurnStartInput;
+    use codex_login::AuthKeyringBackendKind;
+    use codex_login::login_with_api_key;
+    use codex_thread_store::ReadThreadParams;
+    use std::sync::Mutex as StdMutex;
+    use std::sync::Weak;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
+
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    #[derive(Default)]
+    struct AdmissionGate {
+        pause_on_resume: bool,
+        armed: AtomicBool,
+        entered: Notify,
+        release: Notify,
+        receipt: StdMutex<Option<Weak<ThreadRegistrationReceipt>>>,
+    }
+
+    impl AdmissionGate {
+        async fn pause(&self, store: &ExtensionData) {
+            if !self.armed.swap(false, Ordering::AcqRel) {
+                return;
+            }
+            {
+                let receipt = store
+                    .get::<ThreadRegistrationReceipt>()
+                    .expect("Core startup registration receipt");
+                assert!(receipt.was_registered());
+                *self.receipt.lock().expect("admission fixture lock") =
+                    Some(Arc::downgrade(&receipt));
+            }
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+    }
+
+    impl TurnLifecycleContributor for AdmissionGate {
+        fn on_turn_start<'a>(&'a self, input: TurnStartInput<'a>) -> ExtensionFuture<'a, ()> {
+            Box::pin(async move {
+                if !self.pause_on_resume && input.token_usage_at_turn_start.is_some() {
+                    self.pause(input.thread_store).await;
+                }
+            })
+        }
+    }
+
+    impl ThreadLifecycleContributor<Config> for AdmissionGate {
+        fn on_thread_resume<'a>(&'a self, input: ThreadResumeInput<'a>) -> ExtensionFuture<'a, ()> {
+            Box::pin(async move {
+                if self.pause_on_resume {
+                    self.pause(input.thread_store).await;
+                }
+            })
+        }
+    }
+
+    let original = responses::start_mock_server().await;
+    let alternate = responses::start_mock_server().await;
+    let mut responses = vec![responses::sse(vec![
+        responses::ev_assistant_message("initial", "provider history sentinel"),
+        responses::ev_completed("initial"),
+    ])];
+    if matches!(change, DuringProviderSelection::PolicyAllowsRollback) {
+        responses.push(responses::sse_completed("after-rollback"));
+    }
+    responses::mount_sse_sequence(&original, responses).await;
+    let home = Arc::new(tempfile::tempdir()?);
+    app_test_support::MockResponsesConfig::new(&original.uri())
+        .with_model_provider("xingchi")
+        .with_provider_name("xingchi")
+        .with_provider_config("experimental_bearer_token = 'fixture-xingchi'")
+        .with_extra_config(&format!(
+            "[model_providers.omniai]\nname = 'omniai'\nbase_url = '{}/v1'\nwire_api = 'responses'\nexperimental_bearer_token = 'fixture-omniai'",
+            alternate.uri()
+        ))
+        .write(home.path())?;
+    let post_admission = matches!(change, DuringProviderSelection::PolicyChangesAfterAdmission);
+    let gate = Arc::new(AdmissionGate {
+        pause_on_resume: post_admission,
+        ..Default::default()
+    });
+    let mut extensions = ExtensionRegistryBuilder::new();
+    extensions.turn_lifecycle_contributor(gate.clone());
+    extensions.thread_lifecycle_contributor(gate.clone());
+    extensions.thread_lifecycle_contributor(Arc::new(ThreadIdle));
+    let test = test_codex()
+        .with_home(Arc::clone(&home))
+        .with_extensions(Arc::new(extensions.build()))
+        .with_config(|config| {
+            config.model_provider = config.model_providers["xingchi"].clone();
+            config.model = Some("mock-model".into());
+            config.agents_enabled = false;
+        })
+        .build_with_auto_env(&original)
+        .await?;
+    test.submit_text_turn("original provider input").await?;
+    ThreadIdle::wait(&test.codex).await;
+    let thread_id = test.session_configured.thread_id;
+    let (mut processor, mut outgoing) = test_processor(&test).await?;
+    let next_policy = Arc::new(StdMutex::new(None));
+    let cloud = CloudConfigBundleLoader::from_getter({
+        let next_policy = Arc::clone(&next_policy);
+        move || {
+            let bundle = next_policy.lock().expect("policy fixture lock").clone();
+            async move { Ok(bundle) }
+        }
+    });
+    processor.config_manager = ConfigManager::new_for_tests(
+        home.path().to_path_buf(),
+        Vec::new(),
+        LoaderOverrides::without_managed_config_for_tests(),
+        cloud,
+    );
+    let turn_processor = TurnRequestProcessor::new(
+        test.thread_manager.clone(),
+        test.thread_store.clone(),
+        processor.outgoing.clone(),
+        AnalyticsEventsClient::disabled(),
+        processor.config.clone(),
+        processor.config_manager.clone(),
+        processor.pending_thread_unloads.clone(),
+        processor.thread_state_manager.clone(),
+        processor.thread_watch_manager.clone(),
+        processor.skills_watcher.clone(),
+        /*turn_cost_worker*/ None,
+    );
+    let subscribers = [ConnectionId(1), ConnectionId(2)];
+    let (observed_tx, mut observed) = mpsc::unbounded_channel();
+    let collector = tokio::spawn(async move {
+        while let Some(envelope) = outgoing.recv().await {
+            if let OutgoingEnvelope::ToConnection {
+                connection_id,
+                message: OutgoingMessage::AppServerNotification(message),
+                ..
+            } = envelope
+                && matches!(
+                    &message.notification,
+                    ServerNotification::ThreadSettingsUpdated(_)
+                        | ServerNotification::TurnCompleted(_)
+                )
+            {
+                let _ = observed_tx.send((connection_id, message.notification));
+            }
+        }
+    });
+    for client in subscribers {
+        processor
+            .connection_initialized(client, ConnectionCapabilities::default())
+            .await;
+    }
+    processor
+        .try_attach_thread_listener(thread_id, test.codex.clone(), subscribers.to_vec())
+        .await;
+    let stored = || {
+        test.thread_store.read_thread(ReadThreadParams {
+            thread_id,
+            include_archived: false,
+            include_history: true,
+        })
+    };
+    let before = stored().await?;
+    assert_eq!(before.model_provider, "xingchi");
+    assert!(serde_json::to_string(&before.history)?.contains("provider history sentinel"));
+
+    let params: TurnStartParams = serde_json::from_value(serde_json::json!({
+        "threadId":thread_id.to_string(),
+        "input":[{"type":"text","text":"discarded provisional input","textElements":[]}],
+        "model":"mock-model"
+    }))?;
+    let request_id = ConnectionRequestId {
+        connection_id: subscribers[0],
+        request_id: RequestId::Integer(1),
+    };
+    let permit = processor
+        .acquire_thread_list_state_permit()
+        .await
+        .map_err(|e| anyhow::anyhow!(e.message))?;
+    gate.armed.store(true, Ordering::Release);
+    let operation = processor.select_provider_model(
+        &request_id,
+        ProviderSelectionRequest::TurnStart(&params),
+        "omniai",
+        "mock-model",
+        (None, None),
+        &turn_processor,
+    );
+    tokio::pin!(operation);
+    timeout(LIMIT, async {
+        tokio::select! {
+            () = gate.entered.notified() => Ok(()),
+            _ = &mut operation => anyhow::bail!("switch finished before the admission barrier"),
+        }
+    })
+    .await??;
+    let registration = gate
+        .receipt
+        .lock()
+        .expect("admission fixture lock")
+        .clone()
+        .context("registration captured")?;
+    assert!(
+        registration
+            .upgrade()
+            .is_some_and(|receipt| receipt.was_registered())
+    );
+    assert_eq!(
+        test.thread_manager.get_thread(thread_id).await.is_ok(),
+        post_admission
+    );
+    assert_eq!(
+        test.thread_manager
+            .list_thread_ids()
+            .await
+            .contains(&thread_id),
+        post_admission
+    );
+    let expected_durable_provider = if post_admission { "omniai" } else { "xingchi" };
+    assert_eq!(stored().await?.model_provider, expected_durable_provider);
+    assert!(observed.try_recv().is_err());
+    match change {
+        DuringProviderSelection::PolicyAllowsRollback
+        | DuringProviderSelection::PolicyDeniesRollback
+        | DuringProviderSelection::PolicyChangesAfterAdmission => {
+            let policy = if matches!(change, DuringProviderSelection::PolicyAllowsRollback) {
+                "allowed_approval_policies = ['never']"
+            } else {
+                "allowed_model_providers = []"
+            };
+            *next_policy.lock().expect("policy fixture lock") =
+                Some(CloudConfigBundleFixture::enterprise_requirement(policy).into_bundle());
+            processor.config_manager.load_managed_requirements().await?;
+        }
+        DuringProviderSelection::OwnerChanges => {
+            let prior = processor.auth_manager.auth_owner();
+            login_with_api_key(
+                home.path(),
+                "fixture-replacement-owner",
+                AuthCredentialsStoreMode::File,
+                AuthKeyringBackendKind::default(),
+            )?;
+            processor.auth_manager.reload().await;
+            assert!(!prior.is_current());
+        }
+    }
+    gate.release.notify_one();
+    let error = timeout(LIMIT, &mut operation)
+        .await?
+        .expect_err("staged turn must be rejected");
+    drop(permit);
+    assert!(
+        error.message.contains("authorization changed")
+            || error.message.contains("Account changed"),
+        "{error:?}"
+    );
+    timeout(LIMIT, test.codex.wait_until_terminated()).await?;
+    timeout(LIMIT, async {
+        while registration.upgrade().is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("staged runtime retained its exact registration receipt after cleanup")?;
+    assert_eq!(stored().await?.model_provider, expected_durable_provider);
+    let history_after = serde_json::to_string(&stored().await?.history)?;
+    assert!(history_after.contains("provider history sentinel"));
+    assert!(!history_after.contains("discarded provisional input"));
+    let subscribed = processor
+        .thread_state_manager
+        .subscribed_connection_ids(thread_id)
+        .await;
+    assert_eq!(
+        subscribed.into_iter().collect::<HashSet<_>>(),
+        HashSet::from(subscribers)
+    );
+
+    if matches!(change, DuringProviderSelection::PolicyAllowsRollback) {
+        let restored = test.thread_manager.get_thread(thread_id).await?;
+        assert!(!Arc::ptr_eq(&restored, &test.codex));
+        assert_eq!(restored.config().await.model_provider_id, "xingchi");
+        assert!(matches!(
+            test.thread_manager
+                .thread_registration(thread_id, &test.codex)
+                .await,
+            ThreadRegistration::Replaced
+        ));
+        let TurnInputSubmission::Started { turn_id, .. } = restored
+            .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+                text: "after the permitted rollback".into(),
+                text_elements: vec![],
+            }]))
+            .await?
+        else {
+            anyhow::bail!("original route did not resume work");
+        };
+        timeout(LIMIT, async {
+            let mut completed = HashSet::new();
+            while completed.len() < subscribers.len() {
+                let (connection_id, notification) =
+                    observed.recv().await.context("notifications open")?;
+                match notification {
+                    ServerNotification::ThreadSettingsUpdated(note) => {
+                        assert_eq!(note.thread_settings.model_provider, "xingchi");
+                    }
+                    ServerNotification::TurnCompleted(note) if note.turn.id == turn_id => {
+                        assert_eq!(note.turn.status, TurnStatus::Completed);
+                        assert!(completed.insert(connection_id));
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(completed, HashSet::from(subscribers));
+            anyhow::Ok(())
+        })
+        .await??;
+        assert!(
+            restored
+                .shutdown_provider_runtime(/*only_if_idle*/ false)
+                .await?
+        );
+        assert!(
+            test.thread_manager
+                .remove_thread_if_matches(&thread_id, &restored)
+                .await
+                .is_some()
+        );
+        timeout(
+            LIMIT,
+            processor.thread_resume(
+                ThreadResumeTarget::Client(request_id.clone()),
+                ThreadResumeParams {
+                    thread_id: thread_id.to_string(),
+                    ..Default::default()
+                },
+                None,
+                None,
+                Default::default(),
+            ),
+        )
+        .await?
+        .map_err(|error| anyhow::anyhow!("cold resume after rollback: {}", error.message))?;
+        let resumed = test.thread_manager.get_thread(thread_id).await?;
+        assert!(!Arc::ptr_eq(&resumed, &restored));
+        assert_eq!(resumed.config().await.model_provider_id, "xingchi");
+        assert!(
+            serde_json::to_string(&stored().await?.history)?
+                .contains("after the permitted rollback")
+        );
+        assert!(
+            resumed
+                .shutdown_provider_runtime(/*only_if_idle*/ false)
+                .await?
+        );
+    } else {
+        assert!(matches!(
+            test.thread_manager
+                .thread_registration(thread_id, &test.codex)
+                .await,
+            ThreadRegistration::Absent
+        ));
+        assert!(observed.try_recv().is_err());
+        if matches!(
+            change,
+            DuringProviderSelection::PolicyDeniesRollback
+                | DuringProviderSelection::PolicyChangesAfterAdmission
+        ) {
+            let denied = processor
+                .thread_resume(
+                    ThreadResumeTarget::Client(request_id.clone()),
+                    ThreadResumeParams {
+                        thread_id: thread_id.to_string(),
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                    Default::default(),
+                )
+                .await;
+            assert!(denied.is_err());
+        }
+    }
+    assert!(
+        alternate
+            .received_requests()
+            .await
+            .context("request recording enabled")?
+            .iter()
+            .all(|request| request.method != "POST")
+    );
+    collector.abort();
+    processor.thread_state_manager.clear_all_listeners().await;
+    processor.skills_watcher.shutdown();
     Ok(())
 }

@@ -1630,12 +1630,11 @@ impl MessageProcessor {
                     .await
             }
             ClientRequest::ThreadSettingsUpdate { mut params, .. } => {
-                let _runtime_permit = if let Some((provider, model)) =
-                    provider_selection::normalize(
-                        &mut params.model,
-                        &mut params.collaboration_mode,
-                    )? {
-                    let permit = self
+                if let Some((provider, model)) = provider_selection::normalize(
+                    &mut params.model,
+                    &mut params.collaboration_mode,
+                )? {
+                    let _runtime_permit = self
                         .thread_processor
                         .acquire_thread_list_state_permit()
                         .await?;
@@ -1648,14 +1647,12 @@ impl MessageProcessor {
                             (app_server_client_name.clone(), client_version.clone()),
                             &self.turn_processor,
                         )
-                        .await?;
-                    Some(permit)
+                        .await
                 } else {
-                    None
-                };
-                self.turn_processor
-                    .thread_settings_update(&request_id, params)
-                    .await
+                    self.turn_processor
+                        .thread_settings_update(&request_id, params)
+                        .await
+                }
             }
             ClientRequest::ThreadMemoryModeSet { params, .. } => {
                 self.thread_processor.thread_memory_mode_set(params).await
@@ -1905,12 +1902,11 @@ impl MessageProcessor {
                     .await
             }
             ClientRequest::TurnStart { mut params, .. } => {
-                let _runtime_permit = if let Some((provider, model)) =
-                    provider_selection::normalize(
-                        &mut params.model,
-                        &mut params.collaboration_mode,
-                    )? {
-                    let permit = self
+                if let Some((provider, model)) = provider_selection::normalize(
+                    &mut params.model,
+                    &mut params.collaboration_mode,
+                )? {
+                    let _runtime_permit = self
                         .thread_processor
                         .acquire_thread_list_state_permit()
                         .await?;
@@ -1923,19 +1919,17 @@ impl MessageProcessor {
                             (app_server_client_name.clone(), client_version.clone()),
                             &self.turn_processor,
                         )
-                        .await?;
-                    Some(permit)
+                        .await
                 } else {
-                    None
-                };
-                self.turn_processor
-                    .turn_start(
-                        request_id.clone(),
-                        params,
-                        app_server_client_name.clone(),
-                        client_version.clone(),
-                    )
-                    .await
+                    self.turn_processor
+                        .turn_start(
+                            request_id.clone(),
+                            params,
+                            app_server_client_name.clone(),
+                            client_version.clone(),
+                        )
+                        .await
+                }
             }
             ClientRequest::ThreadGuardianReview { params, .. } => {
                 let cancellation = &request_context.cancellation;
