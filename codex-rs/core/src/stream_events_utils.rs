@@ -106,6 +106,12 @@ pub(crate) async fn record_completed_response_item_with_finalized_facts(
     if let Some(handoff) = crate::agent::control::guardian_mcp_handoff(sess, step_context, item) {
         metadata.get_or_insert_default().guardian_mcp_handoff = Some(handoff);
     }
+    crate::context_manager::model_history_portability::annotate_opaque_item(
+        item,
+        &mut metadata,
+        &turn_context.config.model_provider_id,
+        &step_context.settings.model_info.slug,
+    );
     sess.record_annotated_conversation_items(
         turn_context,
         &step_context.settings.model_info,

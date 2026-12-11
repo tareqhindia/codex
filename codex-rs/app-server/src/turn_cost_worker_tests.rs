@@ -71,6 +71,8 @@ async fn handle_observes_only_matching_model_provider() {
         .await
         .expect("test config");
     let model_provider = ModelProviderInfo {
+        auto_compact_request_interval: None,
+        auto_compact_context_percent: None,
         name: "provider-a".to_string(),
         base_url: Some("https://provider-a.example/v1".to_string()),
         ..Default::default()
@@ -198,6 +200,8 @@ async fn custom_provider_auth_failure_retries_without_auth_changes() {
         .await
         .expect("test config");
     config.model_provider = ModelProviderInfo {
+        auto_compact_request_interval: None,
+        auto_compact_context_percent: None,
         name: "custom-provider".to_string(),
         base_url: Some(server.uri()),
         requires_openai_auth: true,
@@ -247,6 +251,8 @@ async fn custom_provider_does_not_send_chatgpt_auth_for_turn_costs() {
         .await
         .expect("test config");
     config.model_provider = ModelProviderInfo {
+        auto_compact_request_interval: None,
+        auto_compact_context_percent: None,
         name: "custom-provider".to_string(),
         base_url: Some(server.uri()),
         requires_openai_auth: true,

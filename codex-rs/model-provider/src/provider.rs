@@ -219,6 +219,11 @@ pub trait ModelProvider: fmt::Debug + Send + Sync {
 
     /// Maps an API client error into the provider's user-facing error representation.
     fn map_api_error(&self, error: ApiError) -> CodexErr {
+        let error = if self.info().is_openai() {
+            error.with_original_session_limit_message()
+        } else {
+            error
+        };
         codex_api::map_api_error(error)
     }
 
@@ -760,10 +765,13 @@ impl ModelProvider for ConfiguredModelProvider {
             .with_runtime_auth(self.catalog_runtime_auth.clone()),
         );
         let auth_manager = self.auth_manager.clone();
+        let responses_catalog =
+            crate::models_endpoint::supports_responses_model_catalog(&self.info);
         let manager = OpenAiModelsManager::with_settings(settings, endpoint, auth_manager);
-        match &self.info.model_catalog_url {
-            Some(_) => Arc::new(manager.with_provider_catalog()),
-            None => Arc::new(manager),
+        if responses_catalog || self.info.model_catalog_url.is_some() {
+            Arc::new(manager.with_provider_catalog())
+        } else {
+            Arc::new(manager)
         }
     }
 
@@ -810,3 +818,7 @@ mod tests;
 #[cfg(test)]
 #[path = "gateway_runtime_tests.rs"]
 mod gateway_runtime_tests;
+
+#[cfg(test)]
+#[path = "provider_compat_tests.rs"]
+mod provider_compat_tests;

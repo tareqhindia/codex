@@ -28,6 +28,7 @@ use codex_login::default_client::create_client_for_route_async;
 use codex_model_provider_info::CHATGPT_CODEX_BASE_URL;
 use codex_model_provider_info::GatewayOAuthConfig;
 use codex_model_provider_info::ModelProviderInfo;
+use codex_model_provider_info::WireApi;
 use codex_models_manager::CatalogLookupPurpose;
 use codex_models_manager::ModelCatalogOriginator;
 use codex_models_manager::manager::ModelsEndpointClient;
@@ -36,6 +37,7 @@ use codex_models_manager::manager::ModelsEndpointResponse;
 use codex_otel::TelemetryAuthMode;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CoreResult;
+use codex_protocol::openai_models::ModelInfo;
 use codex_response_debug_context::extract_response_debug_context;
 use codex_response_debug_context::telemetry_transport_error_message;
 use codex_runtime_agent_instance::RuntimeAuthManager;
@@ -104,8 +106,52 @@ fn supports_gateway_catalog(info: &ModelProviderInfo) -> bool {
     }
 }
 
+pub(crate) fn supports_responses_model_catalog(info: &ModelProviderInfo) -> bool {
+    if info.is_openai()
+        || info.wire_api != WireApi::Responses
+        || info.gateway_oauth.is_some()
+        || info.model_catalog_url.is_some()
+        || info.requires_openai_auth
+        || info.name == "gpt-oss"
+    {
+        return false;
+    }
+    // Use the existing first-party policy and redirect checks. Plain HTTP is
+    // accepted only for loopback test servers and local Responses endpoints.
+    supports_gateway_catalog(info)
+        || info
+            .base_url
+            .as_deref()
+            .and_then(|value| codex_http_client::validate_endpoint_url(value, "base_url").ok())
+            .is_some_and(|url| {
+                url.scheme() == "http"
+                    && match url.host() {
+                        Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
+                        Some(url::Host::Ipv6(addr)) => addr.is_loopback(),
+                        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+                        None => false,
+                    }
+            })
+}
+
 fn is_provider_catalog(info: &ModelProviderInfo) -> bool {
-    info.model_catalog_url.is_some() || supports_gateway_catalog(info)
+    info.model_catalog_url.is_some()
+        || supports_gateway_catalog(info)
+        || supports_responses_model_catalog(info)
+}
+
+fn model_info_for_external_id(id: String) -> ModelInfo {
+    // An ID-only `/models` entry does not advertise a context window,
+    // reasoning controls, or input modalities. Keep only Codex's generic
+    // fallback metadata and the presence required for the picker.
+    let mut model = codex_models_manager::model_info::model_info_from_slug(&id);
+    model.visibility = codex_protocol::openai_models::ModelVisibility::List;
+    model.context_window = None;
+    model.max_context_window = None;
+    model.auto_compact_token_limit = None;
+    model.supports_reasoning_summary_parameter = false;
+    model.input_modalities = vec![codex_protocol::openai_models::InputModality::Text];
+    model
 }
 
 /// Provider-owned OpenAI-compatible `/models` endpoint.
@@ -283,15 +329,21 @@ impl OpenAiModelsEndpoint {
                 .await?;
             let client = ModelsClient::new(transport, api_provider, api_auth)
                 .with_telemetry(Some(request_telemetry));
-            client
-                .list_models(
-                    request_url,
-                    HeaderMap::new(),
-                    (provider_catalog && self.provider_info.model_catalog_url.is_none())
-                        .then_some(1024 * 1024),
-                )
-                .await
-                .map_err(|mut error| {
+            let result = if supports_responses_model_catalog(&self.provider_info) {
+                client
+                    .list_external_models(request_url, HeaderMap::new(), model_info_for_external_id)
+                    .await
+            } else {
+                client
+                    .list_models(
+                        request_url,
+                        HeaderMap::new(),
+                        (provider_catalog && self.provider_info.model_catalog_url.is_none())
+                            .then_some(1024 * 1024),
+                    )
+                    .await
+            };
+            result.map_err(|mut error| {
                     if provider_catalog
                         && let codex_api::ApiError::Transport(TransportError::Http {
                             url,
@@ -394,6 +446,10 @@ impl ModelsEndpointClient for OpenAiModelsEndpoint {
 
     fn has_command_auth(&self) -> bool {
         self.provider_info.has_command_auth()
+    }
+
+    fn supports_responses_model_catalog(&self) -> bool {
+        supports_responses_model_catalog(&self.provider_info)
     }
 
     fn uses_codex_backend(&self) -> ModelsEndpointFuture<'_, bool> {

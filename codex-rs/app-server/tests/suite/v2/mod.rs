@@ -178,6 +178,7 @@ mod thread_sample;
 #[path = "thread_search_streaming_tests.rs"]
 mod thread_search_streaming;
 mod thread_sections;
+mod provider_selection_integration;
 mod thread_settings_update;
 mod thread_shell_command;
 mod thread_start;

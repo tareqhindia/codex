@@ -361,6 +361,8 @@ async fn check_thread_title_generation(scenario: TitleScenario) -> color_eyre::R
     app.config.model = Some("gpt-5.2".to_string());
     app.config.model_provider_id = provider_id.to_string();
     app.config.model_provider = ModelProviderInfo {
+        auto_compact_request_interval: None,
+        auto_compact_context_percent: None,
         name: "Thread title test".to_string(),
         base_url: Some(format!("{}/v1", server.uri())),
         request_max_retries: Some(0),

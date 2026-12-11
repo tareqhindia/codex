@@ -29,6 +29,7 @@ use codex_analytics::CompactionPhase;
 use codex_analytics::CompactionReason;
 use codex_analytics::CompactionTrigger;
 use codex_history::CodexHarnessMetadata;
+use codex_history::ModelHistoryOrigin;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::BaseInstructions;
@@ -46,6 +47,7 @@ pub(super) struct RemoteCompactV2Attempt {
     pub(super) prompt_input: Vec<ResponseItem>,
     pub(super) prompt_input_metadata: Vec<Option<CodexHarnessMetadata>>,
     pub(super) compaction_output: ResponseItem,
+    pub(super) opaque_model_origin: ModelHistoryOrigin,
     pub(super) compaction_response_id: String,
     pub(super) token_usage: Option<TokenUsage>,
     /// Keeps a session created for standalone compaction alive through lifecycle completion.
@@ -96,7 +98,10 @@ pub(super) async fn run_remote_compact_v2_attempt(
     ) = match input {
         RemoteCompactV2AttemptInput::Foreground(client_session) => {
             let model_info = turn_context.model_info();
-            let mut history = sess.clone_history().await;
+            let mut history = sess.clone_history().await.with_portable_model_history(
+                &turn_context.config.model_provider_id,
+                &model_info.slug,
+            );
             let input_goal_ids = UserGoalUpdate::message_ids(history.raw_items());
             let tools_in_history = step_context.incremental_tools_feature().is_some()
                 && history.has_tool_declarations();
@@ -354,6 +359,10 @@ pub(super) async fn run_remote_compact_v2_attempt(
         prompt_input,
         prompt_input_metadata,
         compaction_output,
+        opaque_model_origin: ModelHistoryOrigin {
+            model_provider: turn_context.config.model_provider_id.clone(),
+            model: model_info.slug.clone(),
+        },
         compaction_response_id: response_id,
         token_usage,
         owned_client_session,
@@ -384,6 +393,11 @@ pub(crate) async fn capture_background_input(
         len: snapshot.annotated_items().len(),
         auth_owner,
     };
+    // Keep the installation proof tied to the real prefix, not its wire projection.
+    snapshot = snapshot.with_portable_model_history(
+        &step_context.turn.config.model_provider_id,
+        &step_context.settings.model_info.slug,
+    );
     trim_function_call_history_to_fit_context_window(
         &mut snapshot,
         &step_context.turn,

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Composes the standard mock Responses provider with test-specific configuration.
+#[derive(Clone)]
 pub struct MockResponsesConfig {
     provider_id: String,
     provider_name: String,

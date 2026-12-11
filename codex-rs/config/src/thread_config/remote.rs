@@ -173,6 +173,8 @@ fn model_provider_from_proto(
         }
     };
     let info = ModelProviderInfo {
+        auto_compact_request_interval: None,
+        auto_compact_context_percent: None,
         name: provider.name,
         base_url: provider.base_url,
         model_catalog_url: provider.model_catalog_url.map(Into::into),
@@ -243,6 +245,7 @@ fn model_provider_to_proto(
         include_internal_metadata: _,
         credential_file,
         capabilities,
+        ..
     } = provider;
 
     proto::ModelProvider {
@@ -598,6 +601,8 @@ mod tests {
 
     fn expected_provider() -> ModelProviderInfo {
         ModelProviderInfo {
+            auto_compact_request_interval: None,
+            auto_compact_context_percent: None,
             name: "Local".to_string(),
             base_url: Some("http://127.0.0.1:8061/api/codex".to_string()),
             model_catalog_url: Some("http://127.0.0.1:8061/api/codex/models".into()),

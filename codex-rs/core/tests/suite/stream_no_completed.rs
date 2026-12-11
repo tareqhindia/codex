@@ -46,6 +46,8 @@ async fn retries_on_early_close() {
     // environment variables.
 
     let model_provider = ModelProviderInfo {
+        auto_compact_request_interval: None,
+        auto_compact_context_percent: None,
         name: "openai".into(),
         base_url: Some(format!("{}/v1", server.uri())),
         model_catalog_url: None,

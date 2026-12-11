@@ -1,6 +1,7 @@
 //! Verifies provider requirements through the public configuration RPCs.
 
 use anyhow::Result;
+use app_test_support::CLEARED_OPENAI_AUTH_ENV;
 use app_test_support::TestAppServer;
 use codex_app_server_protocol::ConfigReadParams;
 use codex_app_server_protocol::ConfigReadResponse;
@@ -17,6 +18,7 @@ use serde_json::json;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::time::timeout;
+use wiremock::MockServer;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_requirements_are_effective_and_read_only() -> Result<()> {
@@ -95,6 +97,46 @@ X-Local = "no"
     let started: ThreadStartResponse =
         timeout(Duration::from_secs(/*secs*/ 60), server.read_response(id)).await??;
     assert_eq!(started.model_provider, "gateway");
+
+    let persistent = server
+        .start_thread(ThreadStartParams {
+            history_mode: Some(codex_app_server_protocol::ThreadHistoryMode::Paginated),
+            ..Default::default()
+        })
+        .await?;
+    let id = server
+        .send_request(
+            "thread/read",
+            Some(json!({"threadId": &persistent.thread.id, "includeTurns": true})),
+        )
+        .await?;
+    let _: codex_app_server_protocol::ThreadReadResponse =
+        timeout(Duration::from_secs(/*secs*/ 60), server.read_response(id)).await??;
+
+    let selector = "codex-provider:openai:fixture-model";
+    for (method, params) in [
+        ("thread/start", json!({"model": selector, "ephemeral": true})),
+        (
+            "thread/resume",
+            json!({"threadId": &persistent.thread.id, "model": selector}),
+        ),
+    ] {
+        let id = server.send_request(method, Some(params)).await?;
+        let error = timeout(
+            Duration::from_secs(/*secs*/ 60),
+            server.read_stream_until_error_message(RequestId::Integer(id)),
+        )
+        .await??;
+        assert_eq!(
+            error.error.data,
+            Some(json!({
+                "type": "modelProviderPolicyConflict",
+                "modelProvider": "openai",
+                "requiredModelProvider": "gateway",
+            })),
+            "{method}"
+        );
+    }
 
     let id = server
         .send_request(
@@ -273,5 +315,90 @@ name = "Local"
     let _: ConfigWriteResponse = server.read_response(id).await?;
     let started = server.start_thread(ThreadStartParams::default()).await?;
     assert_eq!(started.model_provider, "openai");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn allowlist_denies_qualified_provider_without_contacting_it() -> Result<()> {
+    let home = TempDir::new()?;
+    let company = MockServer::start().await;
+    let denied = MockServer::start().await;
+    std::fs::write(
+        home.path().join("requirements.toml"),
+        format!(
+            r#"
+allowed_model_providers = ["company"]
+[model_providers.company]
+name = "Company"
+base_url = "{}/v1"
+"#,
+            company.uri()
+        ),
+    )?;
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            r#"
+[model_providers.local]
+name = "Local"
+base_url = "{url}/v1"
+model_catalog_url = "{url}/v1/models"
+experimental_bearer_token = "fixture-denied"
+"#,
+            url = denied.uri(),
+        ),
+    )?;
+
+    let mut server = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .with_mock_chatgpt_backend()
+        .with_env_overrides(CLEARED_OPENAI_AUTH_ENV)
+        .build_initialized()
+        .await?;
+    let started = server.start_thread(ThreadStartParams::default()).await?;
+    assert_eq!(started.model_provider, "company");
+
+    let thread_id = &started.thread.id;
+    let denied_model = "codex-provider:local:local-only-model";
+    for (method, params) in [
+        ("model/list", json!({"modelProvider": "local"})),
+        (
+            "thread/start",
+            json!({"model": denied_model, "ephemeral": true}),
+        ),
+        (
+            "thread/settings/update",
+            json!({"threadId": thread_id, "model": denied_model}),
+        ),
+        (
+            "turn/start",
+            json!({
+                "threadId": thread_id,
+                "model": denied_model,
+                "input": [{"type": "text", "text": "return the fixture value", "textElements": []}],
+            }),
+        ),
+    ] {
+        let id = server.send_request(method, Some(params)).await?;
+        let error = timeout(
+            Duration::from_secs(/*secs*/ 60),
+            server.read_stream_until_error_message(RequestId::Integer(id)),
+        )
+        .await??;
+        assert_eq!(error.error.code, -32600, "{method}: {error:?}");
+        assert!(
+            error.error.message.contains("Model provider 'local' is not permitted by requirements.toml."),
+            "{method}: {error:?}"
+        );
+    }
+    assert!(server.shutdown_gracefully().await?.success());
+    assert!(
+        denied
+            .received_requests()
+            .await
+            .expect("request recording enabled")
+            .is_empty()
+    );
     Ok(())
 }

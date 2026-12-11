@@ -736,6 +736,16 @@ impl ConfigLayerStack {
         Ok(self)
     }
 
+    /// Replace only the session's selected provider and model without accumulating layers.
+    pub fn with_session_model_selection(
+        self,
+        provider: &str,
+        model: &str,
+    ) -> std::io::Result<Self> {
+        self.with_session_section("model_provider", TomlValue::String(provider.to_owned()))?
+            .with_session_section("model", TomlValue::String(model.to_owned()))
+    }
+
     pub fn with_session_plugins(self, plugins: TomlValue) -> std::io::Result<Self> {
         self.with_session_section("plugins", plugins)
     }

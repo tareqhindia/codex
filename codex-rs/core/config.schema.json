@@ -3499,6 +3499,19 @@
           ],
           "description": "Command-backed bearer-token configuration for this provider."
         },
+        "auto_compact_context_percent": {
+          "description": "Optional external-provider context-window percentage at which to invoke Codex's existing token compaction path. It only applies when the selected model reports a context window; it is never used to guess one.",
+          "format": "uint8",
+          "maximum": 100.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "auto_compact_request_interval": {
+          "description": "Optional conservative interval for standalone compaction, measured in sampling attempts rather than user turns. This is not a provider limit.",
+          "format": "uint64",
+          "minimum": 1.0,
+          "type": "integer"
+        },
         "aws": {
           "allOf": [
             {

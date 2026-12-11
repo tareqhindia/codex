@@ -1,5 +1,6 @@
 mod history;
 mod media_availability;
+pub(crate) mod model_history_portability;
 mod normalize;
 mod sampling;
 pub(crate) mod updates;

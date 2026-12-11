@@ -88,6 +88,7 @@ pub(crate) struct SessionState {
     /// Persisted origin of the session base instructions, when known.
     pub(crate) base_instructions_provenance: Option<BaseInstructionsProvenance>,
     pub(crate) history: ContextManager,
+    pub(crate) session_turn_guard: crate::session::turn_guard::SessionTurnGuard,
     /// Durable injected mail awaiting an ordinary mailbox wake; never re-enqueued as input.
     pub(crate) pending_recorded_mail_sequence: u64,
     /// Newly recorded files awaiting best-effort lookup after the input batch is durable.
@@ -153,6 +154,7 @@ impl SessionState {
             service_tier_acceptance: None,
             base_instructions_provenance: None,
             history,
+            session_turn_guard: Default::default(),
             pending_audio_duration_ids: BTreeSet::new(),
             pending_recorded_mail_sequence: 0,
             history_reset: CancellationToken::new(),

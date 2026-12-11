@@ -64,6 +64,8 @@ async fn continue_after_stream_error() {
     // server. Use an existing env var (PATH) to satisfy the auth plumbing
     // without requiring a real secret.
     let provider = ModelProviderInfo {
+        auto_compact_request_interval: None,
+        auto_compact_context_percent: None,
         name: "mock-openai".into(),
         base_url: Some(format!("{}/v1", server.uri())),
         model_catalog_url: None,

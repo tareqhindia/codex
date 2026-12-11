@@ -217,6 +217,20 @@ pub struct ModelProviderInfo {
     pub request_max_retries: Option<u64>,
     /// Number of times to retry reconnecting a dropped streaming response before failing.
     pub stream_max_retries: Option<u64>,
+    /// Optional conservative interval for standalone compaction, measured in
+    /// sampling attempts rather than user turns. This is not a provider limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_request_interval: Option<NonZeroU64>,
+    /// Optional external-provider context-window percentage at which to invoke
+    /// Codex's existing token compaction path. It only applies when the selected
+    /// model reports a context window; it is never used to guess one.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_auto_compact_context_percent",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(range(min = 1, max = 100))]
+    pub auto_compact_context_percent: Option<u8>,
     /// Idle timeout (in milliseconds) to wait for activity on a streaming response before treating
     /// the connection as lost.
     pub stream_idle_timeout_ms: Option<u64>,
@@ -241,6 +255,19 @@ pub struct ModelProviderInfo {
     #[serde(skip)]
     #[schemars(skip)]
     pub include_internal_metadata: bool,
+}
+
+fn deserialize_auto_compact_context_percent<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let percent = Option::<u8>::deserialize(deserializer)?;
+    if percent.is_some_and(|percent| !(1..=100).contains(&percent)) {
+        return Err(serde::de::Error::custom(
+            "auto_compact_context_percent must be between 1 and 100",
+        ));
+    }
+    Ok(percent)
 }
 
 /// AWS SigV4 auth configuration for a model provider.
@@ -589,6 +616,8 @@ other non-default provider fields are not supported"
 
     pub fn create_openai_provider(base_url: Option<String>) -> ModelProviderInfo {
         ModelProviderInfo {
+            auto_compact_request_interval: None,
+            auto_compact_context_percent: None,
             name: OPENAI_PROVIDER_NAME.into(),
             base_url,
             model_catalog_url: None,
@@ -640,6 +669,8 @@ other non-default provider fields are not supported"
         aws: Option<ModelProviderAwsAuthInfo>,
     ) -> ModelProviderInfo {
         ModelProviderInfo {
+            auto_compact_request_interval: None,
+            auto_compact_context_percent: None,
             name: AMAZON_BEDROCK_PROVIDER_NAME.into(),
             // The runtime provider derives the regional Mantle endpoint when
             // this is unset. A configured value is therefore unambiguously an
@@ -690,6 +721,8 @@ other non-default provider fields are not supported"
 
     pub fn create_gcp_provider() -> ModelProviderInfo {
         ModelProviderInfo {
+            auto_compact_request_interval: None,
+            auto_compact_context_percent: None,
             name: GCP_PROVIDER_NAME.into(),
             base_url: None,
             model_catalog_url: None,
@@ -949,6 +982,8 @@ pub fn create_oss_provider(default_provider_port: u16, wire_api: WireApi) -> Mod
 
 pub fn create_oss_provider_with_base_url(base_url: &str, wire_api: WireApi) -> ModelProviderInfo {
     ModelProviderInfo {
+        auto_compact_request_interval: None,
+        auto_compact_context_percent: None,
         name: "gpt-oss".into(),
         base_url: Some(base_url.into()),
         model_catalog_url: None,

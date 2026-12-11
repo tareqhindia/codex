@@ -152,6 +152,7 @@ pub(crate) async fn run_inline_auto_compact_task(
             CompactionImplementation::Responses,
             phase,
         ),
+        /*request_turn_id*/ None,
     )
     .await
 }
@@ -163,7 +164,7 @@ pub(crate) async fn run_compact_task(
     input: Vec<ResolvedUserInput>,
 ) -> CodexResult<()> {
     run_compact_task_inner(
-        sess.clone(),
+        Arc::clone(&sess),
         Arc::clone(&step_context),
         step_context,
         input,
@@ -174,9 +175,41 @@ pub(crate) async fn run_compact_task(
             CompactionImplementation::Responses,
             CompactionPhase::StandaloneTurn,
         ),
+        /*request_turn_id*/ None,
     )
     .await?;
     Ok(())
+}
+
+/// Run the native manual-compatible request without admitting another UI turn.
+pub(crate) async fn run_turn_guard_compact(
+    sess: Arc<Session>,
+    step_context: Arc<StepContext>,
+    world_state: Arc<WorldState>,
+) -> CodexResult<bool> {
+    let prompt = step_context
+        .turn
+        .config
+        .compact_prompt
+        .as_deref()
+        .unwrap_or(SUMMARIZATION_PROMPT)
+        .to_owned();
+    let request_turn_id = format!("turn-guard-{}", uuid::Uuid::new_v4());
+    run_compact_task_inner(
+        sess,
+        Arc::clone(&step_context),
+        step_context,
+        vec![ResolvedUserInput::text(prompt)],
+        world_state,
+        CompactionTurnMetadata::new(
+            CompactionTrigger::Manual,
+            CompactionReason::UserRequested,
+            CompactionImplementation::Responses,
+            CompactionPhase::StandaloneTurn,
+        ),
+        Some(&request_turn_id),
+    )
+    .await
 }
 
 async fn run_compact_task_inner(
@@ -186,6 +219,7 @@ async fn run_compact_task_inner(
     input: Vec<ResolvedUserInput>,
     world_state: Arc<WorldState>,
     compaction_metadata: CompactionTurnMetadata,
+    request_turn_id: Option<&str>,
 ) -> CodexResult<bool> {
     let turn_context = Arc::clone(&step_context.turn);
     let trigger = compaction_metadata.trigger();
@@ -223,6 +257,7 @@ async fn run_compact_task_inner(
         input,
         world_state,
         compaction_metadata,
+        request_turn_id,
     )
     .await;
     let status = compaction_status_from_result(&result);
@@ -254,6 +289,9 @@ async fn run_compact_task_inner(
     let result = sess.finish_compaction(&turn_context, phase, result.map(|_| true));
     if let Err(err) = &result
         && !matches!(phase, CompactionPhase::PostTurn)
+        && request_turn_id.is_none()
+        && !(matches!(trigger, CompactionTrigger::Auto)
+            && crate::session::turn_guard::should_recover(&sess, &turn_context, err))
         && !matches!(err.details(), CodexErrorDetails::Interrupted)
         && !crate::tasks::ends_turn_as_interrupted(err)
     {
@@ -274,6 +312,7 @@ async fn run_compact_task_inner_impl(
     input: Vec<ResolvedUserInput>,
     world_state: Arc<WorldState>,
     compaction_metadata: CompactionTurnMetadata,
+    request_turn_id: Option<&str>,
 ) -> CodexResult<String> {
     let turn_context = Arc::clone(&step_context.turn);
     let mut request = crate::hook_runtime::sampling::SamplingRequest::new(
@@ -316,6 +355,10 @@ async fn run_compact_task_inner_impl(
         // Clone is required because of the loop
         let mut turn_input = history
             .clone()
+            .with_portable_model_history(
+                &turn_context.config.model_provider_id,
+                &turn_context.model_info().slug,
+            )
             .for_prompt_annotated(
                 &turn_context.model_info().input_modalities,
                 sess.services.image_store.as_ref(),
@@ -350,9 +393,12 @@ async fn run_compact_task_inner_impl(
             cyber_access_program: turn_context.cyber_access_program,
             ..Default::default()
         };
-        let responses_metadata = sess
+        let mut responses_metadata = sess
             .compaction_responses_metadata(&step_context, compaction_metadata)
             .await;
+        if let Some(request_turn_id) = request_turn_id {
+            responses_metadata.turn_id = Some(request_turn_id.to_owned());
+        }
         let mut prompt = Arc::new(prompt);
         let attempt_result = loop {
             let result = drain_to_completed(
@@ -396,6 +442,13 @@ async fn run_compact_task_inner_impl(
                     continue;
                 }
                 sess.set_total_tokens_full(turn_context.as_ref()).await;
+                return Err(e);
+            }
+            Err(e)
+                if crate::session::turn_guard::should_recover(&sess, &turn_context, &e)
+                    && (matches!(compaction_metadata.trigger(), CompactionTrigger::Auto)
+                        || request_turn_id.is_some()) =>
+            {
                 return Err(e);
             }
             Err(e) => {
@@ -493,6 +546,12 @@ async fn run_compact_task_inner_impl(
         },
     )
     .await;
+    if matches!(
+        compaction_metadata.phase(),
+        CompactionPhase::StandaloneTurn
+    ) {
+        crate::session::turn_guard::record_compacted(&sess, &turn_context).await;
+    }
     sess.recompute_token_usage(&replacement_step_context.turn)
         .await;
 

@@ -143,6 +143,10 @@ async fn prepared_prefix_rejection_respects_caller_intent(
                 encrypted_content: "stale-summary".to_string(),
                 internal_chat_message_metadata_passthrough: None,
             },
+            opaque_model_origin: codex_history::ModelHistoryOrigin {
+                model_provider: step.turn.config.model_provider_id.clone(),
+                model: step.settings.model_info.slug.clone(),
+            },
             compaction_response_id: "prepared".to_string(),
             token_usage: Some(TokenUsage {
                 output_tokens: 777,

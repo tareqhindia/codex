@@ -31,6 +31,7 @@ pub(crate) async fn context_window_token_status(
         sess,
         turn_context.config.as_ref(),
         turn_context.model_info().as_ref(),
+        external_compact_percent(turn_context),
     )
     .await
 }
@@ -42,7 +43,7 @@ pub(crate) async fn context_window_token_status_for_model(
     model_info: &ModelInfo,
 ) -> ContextWindowTokenStatus {
     let Some(actor_turn) = actor_turn else {
-        return context_window_token_status_with_config(sess, config, model_info).await;
+        return context_window_token_status_with_config(sess, config, model_info, /*external_compact_percent*/ None).await;
     };
     let mut config = config.clone();
     config.token_budget = super::token_budget::resolve_token_budget(
@@ -50,38 +51,75 @@ pub(crate) async fn context_window_token_status_for_model(
         actor_turn.use_model_token_budget_defaults,
         model_info,
     );
-    context_window_token_status_with_config(sess, &config, model_info).await
+    context_window_token_status_with_config(
+        sess,
+        &config,
+        model_info,
+        external_compact_percent(actor_turn),
+    )
+    .await
+}
+
+fn external_compact_percent(turn_context: &TurnContext) -> Option<u8> {
+    // Keep the official OpenAI behavior on its existing threshold path.
+    provider_compact_percent(
+        &turn_context.config.model_provider_id,
+        turn_context.provider.info().is_openai(),
+        turn_context.provider.info().auto_compact_context_percent,
+    )
+}
+
+fn provider_compact_percent(
+    provider_id: &str,
+    native_openai_provider: bool,
+    configured_percent: Option<u8>,
+) -> Option<u8> {
+    (!native_openai_provider && !provider_id.eq_ignore_ascii_case("openai"))
+        .then_some(configured_percent)
+        .flatten()
 }
 
 async fn context_window_token_status_with_config(
     sess: &Session,
     config: &Config,
     model_info: &ModelInfo,
+    external_compact_percent: Option<u8>,
 ) -> ContextWindowTokenStatus {
     let active_context_tokens = sess.get_total_token_usage().await;
 
     // Count either the full active context or only the tokens added after the initial prefix.
-    let (auto_compact_scope_tokens, auto_compact_scope_limit, auto_compact_window_prefill_tokens) =
-        match config.model_auto_compact_token_limit_scope {
-            AutoCompactTokenLimitScope::Total => (
-                active_context_tokens,
-                model_info.auto_compact_token_limit(),
-                None,
-            ),
-            AutoCompactTokenLimitScope::BodyAfterPrefix => {
-                let window = sess.auto_compact_window_snapshot().await;
-                let baseline = window.prefill_input_tokens.unwrap_or(active_context_tokens);
+    let (
+        auto_compact_scope_tokens,
+        mut auto_compact_scope_limit,
+        auto_compact_window_prefill_tokens,
+    ) = match config.model_auto_compact_token_limit_scope {
+        AutoCompactTokenLimitScope::Total => (
+            active_context_tokens,
+            model_info.auto_compact_token_limit(),
+            None,
+        ),
+        AutoCompactTokenLimitScope::BodyAfterPrefix => {
+            let window = sess.auto_compact_window_snapshot().await;
+            let baseline = window.prefill_input_tokens.unwrap_or(active_context_tokens);
 
-                let scope_limit = config
-                    .model_auto_compact_token_limit
-                    .or_else(|| model_info.auto_compact_token_limit());
-                (
-                    active_context_tokens.saturating_sub(baseline),
-                    scope_limit,
-                    window.prefill_input_tokens,
-                )
-            }
-        };
+            let scope_limit = config
+                .model_auto_compact_token_limit
+                .or_else(|| model_info.auto_compact_token_limit());
+            (
+                active_context_tokens.saturating_sub(baseline),
+                scope_limit,
+                window.prefill_input_tokens,
+            )
+        }
+    };
+
+    if config.model_auto_compact_token_limit_scope == AutoCompactTokenLimitScope::Total {
+        auto_compact_scope_limit = compact_limit_at_provider_percent(
+            auto_compact_scope_limit,
+            model_info.resolved_context_window(),
+            external_compact_percent,
+        );
+    }
 
     // The model's full context window is a hard cap, independent of the auto-compaction scope.
     let full_context_window_limit = model_info.resolved_context_window().map(|context_window| {
@@ -131,3 +169,19 @@ async fn context_window_token_status_with_config(
         turn_end_compaction_threshold_reached,
     }
 }
+
+fn compact_limit_at_provider_percent(
+    existing_limit: Option<i64>,
+    context_window: Option<i64>,
+    percent: Option<u8>,
+) -> Option<i64> {
+    let (Some(context_window), Some(percent)) = (context_window, percent) else {
+        return existing_limit;
+    };
+    let provider_limit = context_window.saturating_mul(i64::from(percent)) / 100;
+    Some(existing_limit.map_or(provider_limit, |existing| existing.min(provider_limit)))
+}
+
+#[cfg(test)]
+#[path = "context_window_tests.rs"]
+mod tests;

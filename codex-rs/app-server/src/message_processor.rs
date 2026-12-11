@@ -50,6 +50,7 @@ use crate::request_processors::ThreadSearchDelivery;
 use crate::request_processors::TurnRequestProcessor;
 use crate::request_processors::WindowsSandboxRequestProcessor;
 use crate::request_processors::account_processor::handle_gcp_setup;
+use crate::request_processors::provider_selection;
 use crate::request_processors::read_server_diagnostics;
 use crate::request_processors::thread_list_state::ThreadListState;
 use crate::request_serialization::QueuedInitializedRequest;
@@ -1627,7 +1628,25 @@ impl MessageProcessor {
                     .thread_environment_attach(&request_id, params)
                     .await
             }
-            ClientRequest::ThreadSettingsUpdate { params, .. } => {
+            ClientRequest::ThreadSettingsUpdate { mut params, .. } => {
+                let _runtime_permit = self
+                    .thread_processor
+                    .acquire_thread_list_state_permit()
+                    .await?;
+                if let Some((provider, model)) =
+                    provider_selection::normalize(&mut params.model, &mut params.collaboration_mode)?
+                {
+                    self.thread_processor
+                        .select_provider_model(
+                            &request_id,
+                            &params.thread_id,
+                            &provider,
+                            &model,
+                            app_server_client_name.clone(),
+                            client_version.clone(),
+                        )
+                        .await?;
+                }
                 self.turn_processor
                     .thread_settings_update(&request_id, params)
                     .await
@@ -1879,7 +1898,26 @@ impl MessageProcessor {
                     .mock_experimental_method(params)
                     .await
             }
-            ClientRequest::TurnStart { params, .. } => {
+            ClientRequest::TurnStart { mut params, .. } => {
+                let _runtime_permit = self
+                    .thread_processor
+                    .acquire_thread_list_state_permit()
+                    .await?;
+                if let Some((provider, model)) =
+                    provider_selection::normalize(&mut params.model, &mut params.collaboration_mode)?
+                {
+                    TurnRequestProcessor::validate_turn_start_input(&params)?;
+                    self.thread_processor
+                        .select_provider_model(
+                            &request_id,
+                            &params.thread_id,
+                            &provider,
+                            &model,
+                            app_server_client_name.clone(),
+                            client_version.clone(),
+                        )
+                        .await?;
+                }
                 self.turn_processor
                     .turn_start(
                         request_id.clone(),
