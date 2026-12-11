@@ -1,4 +1,5 @@
 use super::*;
+use crate::AuthError;
 use crate::auth::AuthProvider;
 use crate::provider::RetryConfig;
 use codex_client::Request;
@@ -37,11 +38,12 @@ impl HttpTransport for CatalogTransport {
 struct CatalogAuth;
 
 impl AuthProvider for CatalogAuth {
-    fn add_auth_headers(&self, headers: &mut HeaderMap) {
+    fn add_auth_headers(&self, headers: &mut HeaderMap) -> Result<(), AuthError> {
         headers.insert(
             http::header::AUTHORIZATION,
             http::HeaderValue::from_static("Bearer fixture-key"),
         );
+        Ok(())
     }
 }
 
@@ -182,7 +184,8 @@ async fn provider_selection_official_decoder_remains_strict_and_external_rejects
         models_client
             .list_models(
                 "https://fixture.invalid/models".to_string(),
-                HeaderMap::new()
+                HeaderMap::new(),
+                /*response_body_limit_bytes*/ None
             )
             .await
             .is_err()
@@ -201,7 +204,8 @@ async fn provider_selection_official_decoder_remains_strict_and_external_rejects
         client
             .list_models(
                 "https://fixture.invalid/models".to_string(),
-                HeaderMap::new()
+                HeaderMap::new(),
+                /*response_body_limit_bytes*/ None
             )
             .await
             .is_err()

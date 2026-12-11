@@ -4,6 +4,7 @@ use codex_history::CodexHarnessMetadata;
 use codex_history::ModelHistoryOrigin;
 use codex_history::ResponseItemEnvelope;
 use codex_history::RolloutItem;
+use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
 
@@ -57,22 +58,30 @@ fn has_opaque_payload(item: &ResponseItem) -> bool {
 
 pub(super) fn project_opaque_items(
     items: &mut Vec<ResponseItemEnvelope>,
-    legacy_origin: Option<&ModelHistoryOrigin>,
+    legacy_origin: Option<&LegacyOpaqueModelOrigin>,
     model_provider: &str,
     model: &str,
+    native_openai: bool,
 ) {
     items.retain_mut(|envelope| {
         if !has_opaque_payload(&envelope.item) {
             return true;
         }
+        let native_checkpoint = native_openai
+            && model_provider == OPENAI_PROVIDER_ID
+            && matches!(envelope.item, ResponseItem::Compaction { .. });
         let origin = envelope
             .metadata
             .as_ref()
             .and_then(|metadata| metadata.opaque_model_origin.as_ref())
-            .or(legacy_origin);
-        if origin
-            .is_some_and(|origin| origin.model_provider == model_provider && origin.model == model)
-        {
+            .map(|origin| (origin.model_provider.as_str(), Some(origin.model.as_str())))
+            .or_else(|| {
+                legacy_origin
+                    .map(|origin| (origin.model_provider.as_str(), origin.model.as_deref()))
+            });
+        if origin.is_some_and(|(provider, producer_model)| {
+            provider == model_provider && (native_checkpoint || producer_model == Some(model))
+        }) {
             return true;
         }
         let keep_visible_item = match &envelope.item {
@@ -99,13 +108,36 @@ fn record_unambiguous<'a>(field: &mut Option<&'a str>, value: &'a str) -> Option
     Some(())
 }
 
-/// Infer an older single-route history only from consistent provenance. Run27
-/// recorded version 0.0.0 and could change providers without a settings snapshot.
-/// Its unannotated ciphertext therefore has no provable single producer here.
-pub(crate) fn legacy_model_history_origin(rollout: &[RolloutItem]) -> Option<ModelHistoryOrigin> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LegacyOpaqueModelOrigin {
+    model_provider: String,
+    model: Option<String>,
+}
+
+fn record_sidecar_provider<'a>(
+    provider: &mut Option<&'a str>,
+    envelope: &'a ResponseItemEnvelope,
+) -> Option<()> {
+    if let Some(origin) = envelope
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.opaque_model_origin.as_ref())
+    {
+        record_unambiguous(provider, &origin.model_provider)?;
+    }
+    Some(())
+}
+
+/// Infer legacy ownership from an unambiguous route. Native OpenAI may compact
+/// with the previous model for its replacement. Other routes require an exact
+/// model. Run27 version 0.0.0 could switch without a settings snapshot.
+pub(crate) fn legacy_model_history_origin(
+    rollout: &[RolloutItem],
+) -> Option<LegacyOpaqueModelOrigin> {
     let mut has_versioned_session_meta = false;
     let mut provider = None;
     let mut model = None;
+    let mut has_single_model = true;
     for item in rollout {
         match item {
             RolloutItem::SessionMeta(line) => {
@@ -122,24 +154,41 @@ pub(crate) fn legacy_model_history_origin(rollout: &[RolloutItem]) -> Option<Mod
             } => {
                 let settings = &event.thread_settings;
                 record_unambiguous(&mut provider, &settings.model_provider_id)?;
-                record_unambiguous(&mut model, &settings.model)?;
+                has_single_model &= record_unambiguous(&mut model, &settings.model).is_some();
             }
-            RolloutItem::TurnContext(context) => record_unambiguous(&mut model, &context.model)?,
+            RolloutItem::TurnContext(context) => {
+                has_single_model &= record_unambiguous(&mut model, &context.model).is_some();
+            }
+            RolloutItem::ResponseItem(envelope) => {
+                record_sidecar_provider(&mut provider, envelope)?
+            }
+            RolloutItem::Compacted(checkpoint) => {
+                for envelope in checkpoint.replacement_history.iter().flatten() {
+                    record_sidecar_provider(&mut provider, envelope)?;
+                }
+            }
             _ => {}
         }
     }
     if !has_versioned_session_meta {
         return None;
     }
-    Some(ModelHistoryOrigin {
-        model_provider: provider?.to_owned(),
-        model: model?.to_owned(),
+    let provider = provider?;
+    let model = model.filter(|_| has_single_model).map(str::to_owned);
+    if model.is_none() && provider != OPENAI_PROVIDER_ID {
+        return None;
+    }
+    Some(LegacyOpaqueModelOrigin {
+        model_provider: provider.to_owned(),
+        model,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use codex_protocol::protocol::SessionMeta;
+    use codex_protocol::protocol::SessionMetaLine;
     use pretty_assertions::assert_eq;
     use serde_json::Value;
     use serde_json::json;
@@ -151,6 +200,66 @@ mod tests {
             annotate_opaque_item(&item, &mut metadata, provider, model);
         }
         ResponseItemEnvelope { item, metadata }
+    }
+
+    #[test]
+    fn portability_preserves_native_compaction_across_models_without_crossing_routes() {
+        let native = retained(
+            json!({"type":"compaction", "encrypted_content":"producer-checkpoint"}),
+            Some((OPENAI_PROVIDER_ID, "previous-model")),
+        );
+        let legacy = retained(
+            json!({"type":"compaction", "encrypted_content":"unannotated-checkpoint"}),
+            None,
+        );
+        let foreign = retained(
+            json!({"type":"compaction", "encrypted_content":"foreign-checkpoint"}),
+            Some(("external", "replacement-model")),
+        );
+        let native_session = RolloutItem::SessionMeta(Box::new(SessionMetaLine {
+            meta: SessionMeta {
+                cli_version: "0.177.1".to_string(),
+                model_provider: Some(OPENAI_PROVIDER_ID.to_string()),
+                ..SessionMeta::default()
+            },
+            git: None,
+        }));
+        let legacy_origin = legacy_model_history_origin(std::slice::from_ref(&native_session))
+            .expect("versioned native routing provenance");
+        assert_eq!(legacy_origin.model, None);
+
+        let history = vec![native.clone(), legacy.clone(), foreign.clone()];
+        let mut request = history.clone();
+        project_opaque_items(
+            &mut request,
+            Some(&legacy_origin),
+            OPENAI_PROVIDER_ID,
+            "replacement-model",
+            /*native_openai*/ true,
+        );
+        assert_eq!(request, vec![native.clone(), legacy]);
+
+        let mixed = vec![native_session, RolloutItem::ResponseItem(foreign.clone())];
+        assert!(legacy_model_history_origin(&mixed).is_none());
+        let mut request = history.clone();
+        project_opaque_items(
+            &mut request,
+            None,
+            OPENAI_PROVIDER_ID,
+            "replacement-model",
+            /*native_openai*/ true,
+        );
+        assert_eq!(request, vec![native]);
+
+        let mut request = history;
+        project_opaque_items(
+            &mut request,
+            Some(&legacy_origin),
+            "external",
+            "replacement-model",
+            /*native_openai*/ false,
+        );
+        assert_eq!(request, vec![foreign]);
     }
 
     #[test]
@@ -192,7 +301,13 @@ mod tests {
         let mut expected_call = call;
         expected_call.item.clear_encrypted_content();
         let mut request = retained.clone();
-        project_opaque_items(&mut request, None, "beta", "shared-model");
+        project_opaque_items(
+            &mut request,
+            None,
+            "beta",
+            "shared-model",
+            /*native_openai*/ false,
+        );
         assert_eq!(
             request,
             vec![expected_reasoning, expected_call, output, current]

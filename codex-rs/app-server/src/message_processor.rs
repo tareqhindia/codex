@@ -40,6 +40,7 @@ use crate::request_processors::McpRequestProcessor;
 use crate::request_processors::PluginRequestProcessor;
 use crate::request_processors::ProcessExecRequestProcessor;
 use crate::request_processors::ProjectRequestProcessor;
+use crate::request_processors::ProviderSelectionRequest;
 use crate::request_processors::RemoteControlRequestProcessor;
 use crate::request_processors::SearchRequestProcessor;
 use crate::request_processors::ThreadGoalRequestProcessor;
@@ -1629,25 +1630,29 @@ impl MessageProcessor {
                     .await
             }
             ClientRequest::ThreadSettingsUpdate { mut params, .. } => {
-                let _runtime_permit = self
-                    .thread_processor
-                    .acquire_thread_list_state_permit()
-                    .await?;
-                if let Some((provider, model)) = provider_selection::normalize(
-                    &mut params.model,
-                    &mut params.collaboration_mode,
-                )? {
+                let _runtime_permit = if let Some((provider, model)) =
+                    provider_selection::normalize(
+                        &mut params.model,
+                        &mut params.collaboration_mode,
+                    )? {
+                    let permit = self
+                        .thread_processor
+                        .acquire_thread_list_state_permit()
+                        .await?;
                     self.thread_processor
                         .select_provider_model(
                             &request_id,
-                            &params.thread_id,
+                            ProviderSelectionRequest::ThreadSettings(&params),
                             &provider,
                             &model,
-                            app_server_client_name.clone(),
-                            client_version.clone(),
+                            (app_server_client_name.clone(), client_version.clone()),
+                            &self.turn_processor,
                         )
                         .await?;
-                }
+                    Some(permit)
+                } else {
+                    None
+                };
                 self.turn_processor
                     .thread_settings_update(&request_id, params)
                     .await
@@ -1900,26 +1905,29 @@ impl MessageProcessor {
                     .await
             }
             ClientRequest::TurnStart { mut params, .. } => {
-                let _runtime_permit = self
-                    .thread_processor
-                    .acquire_thread_list_state_permit()
-                    .await?;
-                if let Some((provider, model)) = provider_selection::normalize(
-                    &mut params.model,
-                    &mut params.collaboration_mode,
-                )? {
-                    TurnRequestProcessor::validate_turn_start_input(&params)?;
+                let _runtime_permit = if let Some((provider, model)) =
+                    provider_selection::normalize(
+                        &mut params.model,
+                        &mut params.collaboration_mode,
+                    )? {
+                    let permit = self
+                        .thread_processor
+                        .acquire_thread_list_state_permit()
+                        .await?;
                     self.thread_processor
                         .select_provider_model(
                             &request_id,
-                            &params.thread_id,
+                            ProviderSelectionRequest::TurnStart(&params),
                             &provider,
                             &model,
-                            app_server_client_name.clone(),
-                            client_version.clone(),
+                            (app_server_client_name.clone(), client_version.clone()),
+                            &self.turn_processor,
                         )
                         .await?;
-                }
+                    Some(permit)
+                } else {
+                    None
+                };
                 self.turn_processor
                     .turn_start(
                         request_id.clone(),

@@ -146,6 +146,20 @@ struct ThreadSettingsBuildParams {
     personality: Option<Personality>,
 }
 
+pub(crate) enum ProviderSelectionRequest<'a> {
+    TurnStart(&'a TurnStartParams),
+    ThreadSettings(&'a ThreadSettingsUpdateParams),
+}
+
+impl ProviderSelectionRequest<'_> {
+    pub(super) fn thread_id(&self) -> &str {
+        match self {
+            Self::TurnStart(params) => &params.thread_id,
+            Self::ThreadSettings(params) => &params.thread_id,
+        }
+    }
+}
+
 impl TurnRequestProcessor {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -176,9 +190,7 @@ impl TurnRequestProcessor {
         }
     }
 
-    pub(crate) fn validate_turn_start_input(
-        params: &TurnStartParams,
-    ) -> Result<(), JSONRPCErrorError> {
+    fn validate_turn_start_input(params: &TurnStartParams) -> Result<(), JSONRPCErrorError> {
         validate_user_input_image_urls(&params.input)
     }
 
@@ -195,9 +207,36 @@ impl TurnRequestProcessor {
             params,
             app_server_client_name,
             app_server_client_version,
+            /*replacement_config*/ None,
         )
         .await
-        .map(|response| Some(response.into()))
+        .map(|response| response.map(Into::into))
+    }
+
+    pub(super) async fn validate_before_provider_replacement(
+        &self,
+        request_id: &ConnectionRequestId,
+        request: ProviderSelectionRequest<'_>,
+        target: &Config,
+    ) -> Result<(), JSONRPCErrorError> {
+        match request {
+            ProviderSelectionRequest::TurnStart(params) => {
+                Self::validate_turn_start_input(params)?;
+                self.turn_start_inner(
+                    request_id.clone(),
+                    params.clone(),
+                    /*app_server_client_name*/ None,
+                    /*app_server_client_version*/ None,
+                    Some(target),
+                )
+                .await?;
+            }
+            ProviderSelectionRequest::ThreadSettings(params) => {
+                self.thread_settings_update_inner(request_id, params.clone(), Some(target))
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn thread_guardian_review(
@@ -306,7 +345,7 @@ impl TurnRequestProcessor {
         request_id: &ConnectionRequestId,
         params: ThreadSettingsUpdateParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        self.thread_settings_update_inner(request_id, params)
+        self.thread_settings_update_inner(request_id, params, /*replacement_config*/ None)
             .await
             .map(|response| Some(response.into()))
     }
@@ -659,7 +698,8 @@ impl TurnRequestProcessor {
         params: TurnStartParams,
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
-    ) -> Result<TurnStartResponse, JSONRPCErrorError> {
+        replacement_config: Option<&Config>,
+    ) -> Result<Option<TurnStartResponse>, JSONRPCErrorError> {
         let (thread_id, thread) =
             self.load_thread(&params.thread_id)
                 .await
@@ -668,9 +708,10 @@ impl TurnRequestProcessor {
                 })?;
         self.ensure_direct_input_allowed(&request_id, thread.as_ref())
             .await?;
+        let config = thread.config().await;
         let requirements = self
             .config_manager
-            .check_thread_model_provider(thread.config().await.as_ref())
+            .check_thread_model_provider(replacement_config.unwrap_or(&config))
             .await
             .map_err(|error| config_load_error(&error))?;
         if let Some(tool_output) = &params.tool_output {
@@ -730,15 +771,17 @@ impl TurnRequestProcessor {
         } else {
             None
         };
-        Self::set_app_server_client_info(
-            thread.as_ref(),
-            app_server_client_name,
-            app_server_client_version,
-        )
-        .await
-        .inspect_err(|error| {
-            self.track_error_response(&request_id, error, /*error_type*/ None);
-        })?;
+        if replacement_config.is_none() {
+            Self::set_app_server_client_info(
+                thread.as_ref(),
+                app_server_client_name,
+                app_server_client_version,
+            )
+            .await
+            .inspect_err(|error| {
+                self.track_error_response(&request_id, error, /*error_type*/ None);
+            })?;
+        }
         let runtime_workspace_roots = params
             .runtime_workspace_roots
             .map(resolve_runtime_workspace_roots);
@@ -790,6 +833,7 @@ impl TurnRequestProcessor {
             .build_thread_settings_overrides(
                 thread.as_ref(),
                 Some(&requirements),
+                replacement_config,
                 ThreadSettingsBuildParams {
                     method: "turn/start",
                     disabled_plugin_ids: params.disabled_plugin_ids,
@@ -807,6 +851,9 @@ impl TurnRequestProcessor {
                 },
             )
             .await?;
+        if replacement_config.is_some() {
+            return Ok(None);
+        }
 
         let submission = thread
             .start_or_steer_turn(
@@ -892,7 +939,7 @@ impl TurnRequestProcessor {
             duration_ms: None,
         };
 
-        Ok(TurnStartResponse { turn })
+        Ok(Some(TurnStartResponse { turn }))
     }
 
     async fn build_environment_override(
@@ -957,6 +1004,7 @@ impl TurnRequestProcessor {
         &self,
         thread: &CodexThread,
         requirements: Option<&codex_config::ConfigRequirementsToml>,
+        replacement_config: Option<&Config>,
         params: ThreadSettingsBuildParams,
     ) -> Result<codex_protocol::protocol::ThreadSettingsOverrides, JSONRPCErrorError> {
         let ThreadSettingsBuildParams {
@@ -1085,7 +1133,11 @@ impl TurnRequestProcessor {
                 );
                 let config = self
                     .config_manager
-                    .load_permission_config_for_thread(&thread_config, cwd, permissions)
+                    .load_permission_config_for_thread(
+                        replacement_config.unwrap_or(&thread_config),
+                        cwd,
+                        permissions,
+                    )
                     .await
                     .map_err(|error| config_load_error(&error))?;
                 if requirements.is_some_and(|checked| {
@@ -1093,9 +1145,9 @@ impl TurnRequestProcessor {
                     checked.model_provider != resolved.model_provider
                         || checked.model_providers != resolved.model_providers
                 }) {
-                    return Err(invalid_request(
-                        "provider requirements changed during turn/start, please retry",
-                    ));
+                    return Err(invalid_request(format!(
+                        "provider requirements changed during {method}, please retry"
+                    )));
                 }
                 // Startup config is allowed to fall back when requirements
                 // disallow a configured profile. An explicit settings update
@@ -1117,7 +1169,7 @@ impl TurnRequestProcessor {
             };
         let effort = effort.map(Some);
 
-        if has_any_overrides {
+        if has_any_overrides && replacement_config.is_none() {
             thread
                 .preview_thread_settings_overrides(CodexThreadSettingsOverrides {
                     request_country: None,
@@ -1171,10 +1223,21 @@ impl TurnRequestProcessor {
         &self,
         request_id: &ConnectionRequestId,
         params: ThreadSettingsUpdateParams,
+        replacement_config: Option<&Config>,
     ) -> Result<ThreadSettingsUpdateResponse, JSONRPCErrorError> {
         let (_, thread) = self.load_thread(&params.thread_id).await?;
         self.ensure_direct_input_allowed(request_id, thread.as_ref())
             .await?;
+        let requirements = if let Some(config) = replacement_config {
+            Some(
+                self.config_manager
+                    .check_thread_model_provider(config)
+                    .await
+                    .map_err(|error| config_load_error(&error))?,
+            )
+        } else {
+            None
+        };
         let cwd = resolve_request_cwd(params.cwd)?;
         let environments =
             resolve_turn_environment_requests(self.thread_manager.as_ref(), params.environments)?;
@@ -1189,7 +1252,8 @@ impl TurnRequestProcessor {
         let thread_settings = self
             .build_thread_settings_overrides(
                 thread.as_ref(),
-                /*requirements*/ None,
+                requirements.as_ref(),
+                replacement_config,
                 ThreadSettingsBuildParams {
                     method: "thread/settings/update",
                     disabled_plugin_ids: params.disabled_plugin_ids,
@@ -1208,7 +1272,9 @@ impl TurnRequestProcessor {
             )
             .await?;
 
-        if thread_settings != codex_protocol::protocol::ThreadSettingsOverrides::default() {
+        if replacement_config.is_none()
+            && thread_settings != codex_protocol::protocol::ThreadSettingsOverrides::default()
+        {
             let (reply, outcome) = oneshot::channel();
             self.submit_core_op(
                 request_id,

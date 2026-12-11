@@ -48,6 +48,9 @@ use tempfile::TempDir;
 use test_case::test_case;
 use tokio::time::timeout;
 
+#[path = "provider_selection_integration.rs"]
+mod provider_selection_integration;
+
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const INVALID_REQUEST_ERROR_CODE: i64 = -32600;
 

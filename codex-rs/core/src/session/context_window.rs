@@ -55,10 +55,7 @@ pub(crate) async fn context_window_token_status_for_model(
         model_info,
     );
     context_window_token_status_with_config(
-        sess,
-        &config,
-        model_info,
-        external_compact_percent(actor_turn),
+        sess, &config, model_info, /*external_compact_percent*/ None,
     )
     .await
 }

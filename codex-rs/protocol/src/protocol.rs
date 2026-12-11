@@ -913,6 +913,12 @@ pub enum Op {
 
     /// Request to shut down codex instance.
     Shutdown,
+    /// Retire a provider runtime and report whether its persistence closed.
+    #[debug("ShutdownProviderRuntime")]
+    ShutdownProviderRuntime {
+        only_if_idle: bool,
+        reply: oneshot::Sender<CodexResult<bool>>,
+    },
 
     /// Execute a user-initiated one-off shell command (triggered by "!cmd").
     ///
@@ -1139,6 +1145,7 @@ impl Op {
             Self::Review { .. } => "review",
             Self::ApproveGuardianDeniedAction { .. } => "approve_guardian_denied_action",
             Self::Shutdown => "shutdown",
+            Self::ShutdownProviderRuntime { .. } => "shutdown_provider_runtime",
             Self::RunUserShellCommand { .. } => "run_user_shell_command",
         }
     }

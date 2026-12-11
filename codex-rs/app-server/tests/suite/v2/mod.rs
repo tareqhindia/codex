@@ -126,7 +126,6 @@ mod plugin_test_support;
 mod plugin_uninstall;
 mod process_exec;
 mod projects;
-mod provider_selection_integration;
 mod rate_limit_reset_credits;
 mod rate_limits;
 #[path = "rate_limits_identity_tests.rs"]

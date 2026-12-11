@@ -48,7 +48,6 @@ use codex_guardian_context::TranscriptHistory;
 use codex_history::CodexHarnessMetadata;
 use codex_history::GuardianHistoryCheckpoint;
 use codex_history::MessageRetention;
-use codex_history::ModelHistoryOrigin;
 use codex_history::ResponseItemEnvelope;
 use codex_history::RetainedContext;
 use codex_history::RetainedContextEntry;
@@ -135,7 +134,7 @@ pub(crate) struct ContextManager {
     /// The oldest items are at the beginning of the vector. Snapshots share the vector until a
     /// caller needs to mutate it, avoiding deep copies for read-only history consumers.
     items: Arc<Vec<ResponseItemEnvelope>>,
-    legacy_opaque_model_origin: Option<ModelHistoryOrigin>,
+    legacy_opaque_model_origin: Option<super::model_history_portability::LegacyOpaqueModelOrigin>,
     /// Compatibility history for legacy review and missing root instructions.
     review_history: Option<TranscriptHistory>,
     /// Captured before recording; replay and legacy backups keep the same storage policy.
@@ -953,19 +952,25 @@ impl ContextManager {
 
     pub(crate) fn restore_legacy_opaque_model_origin(
         &mut self,
-        origin: Option<ModelHistoryOrigin>,
+        origin: Option<super::model_history_portability::LegacyOpaqueModelOrigin>,
     ) {
         self.legacy_opaque_model_origin = origin;
     }
 
     /// Projects only a request snapshot. The durable history and native review
     /// inputs still own their original response items and sidecar evidence.
-    pub(crate) fn with_portable_model_history(mut self, model_provider: &str, model: &str) -> Self {
+    pub(crate) fn with_portable_model_history(
+        mut self,
+        model_provider: &str,
+        model: &str,
+        native_openai: bool,
+    ) -> Self {
         super::model_history_portability::project_opaque_items(
             Arc::make_mut(&mut self.items),
             self.legacy_opaque_model_origin.as_ref(),
             model_provider,
             model,
+            native_openai,
         );
         self
     }

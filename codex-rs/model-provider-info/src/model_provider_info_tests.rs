@@ -1124,7 +1124,8 @@ fn cyber_access_program_capability_uses_provider_identity_and_explicit_overrides
 
 #[test]
 fn auto_compact_context_percent_is_bounded() {
-    let provider: ModelProviderInfo = toml::from_str("auto_compact_context_percent = 50").expect("the 50 percent provider config must parse");
+    let provider: ModelProviderInfo = toml::from_str("auto_compact_context_percent = 50")
+        .expect("the 50 percent provider config must parse");
     assert_eq!(provider.auto_compact_context_percent, Some(50));
     for value in [0, 101] {
         let config = format!("auto_compact_context_percent = {value}");

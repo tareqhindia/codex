@@ -16,6 +16,9 @@ struct ProviderState {
     rejected: u64,
     request_thread_id: Option<String>,
     summary_expected: bool,
+    requests: u64,
+    compact_positions: Vec<u64>,
+    retry_on_request: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -36,6 +39,8 @@ impl Respond for LimitedProvider {
         )
         .expect("metadata JSON");
         let mut state = self.state.lock().expect("provider state lock");
+        state.requests += 1;
+        let request_number = state.requests;
         let thread_id = metadata["thread_id"]
             .as_str()
             .expect("thread id")
@@ -59,6 +64,7 @@ impl Respond for LimitedProvider {
                 );
                 state.count = 0;
                 state.resets += 1;
+                state.compact_positions.push(request_number);
                 state.summary_expected = true;
                 return ResponseTemplate::new(200)
                     .insert_header("content-type", "text/event-stream")
@@ -108,6 +114,15 @@ impl Respond for LimitedProvider {
             state.summary_expected = false;
         }
         state.count += 1;
+        if state.retry_on_request == Some(request_number) {
+            return ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_failed(
+                    "retry-on-threshold",
+                    "server_error",
+                    "the fixture requests a stream retry",
+                ));
+        }
         ResponseTemplate::new(200)
             .insert_header("content-type", "text/event-stream")
             .set_body_string(sse(vec![
@@ -193,6 +208,47 @@ async fn turn_guard_prevention_multiple_cycles_below_distinct_fixture_limits() {
     ] {
         exercise_provider(provider, limit, Some(50), true).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turn_guard_compacts_before_retrying_after_request_85() -> anyhow::Result<()> {
+    let server = start_mock_server().await;
+    let state = Arc::new(Mutex::new(ProviderState {
+        retry_on_request: Some(85),
+        ..ProviderState::default()
+    }));
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(LimitedProvider {
+            state: Arc::clone(&state),
+            limit: 100,
+            reject_compact: false,
+            http_error: true,
+        })
+        .mount(&server)
+        .await;
+    let mut provider = non_openai_model_provider(&server);
+    provider.auto_compact_request_interval = std::num::NonZeroU64::new(85);
+    let test = test_codex()
+        .with_config(move |config| {
+            config.model_provider = provider;
+            config.model_provider_id = "xingchi".to_string();
+            config.model_auto_compact_token_limit = Some(10_000_000);
+            set_test_compact_prompt(config);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    for turn in 1..=85 {
+        test.submit_text_turn(&format!("KEEP_SENTINEL; turn {turn}"))
+            .await?;
+    }
+    let state = state.lock().expect("provider state lock");
+    assert_eq!(state.requests, 87);
+    assert_eq!(state.compact_positions, vec![86]);
+    assert_eq!(state.count, 1);
+    assert_eq!(state.rejected, 0);
+    assert!(!state.summary_expected);
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

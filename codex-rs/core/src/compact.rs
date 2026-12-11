@@ -358,6 +358,7 @@ async fn run_compact_task_inner_impl(
             .with_portable_model_history(
                 &turn_context.config.model_provider_id,
                 &turn_context.model_info().slug,
+                turn_context.provider.info().is_openai(),
             )
             .for_prompt_annotated(
                 &turn_context.model_info().input_modalities,

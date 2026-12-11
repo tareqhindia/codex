@@ -14,6 +14,7 @@ use codex_models_manager::manager::OpenAiModelsManager;
 use codex_models_manager::manager::RefreshStrategy;
 use codex_models_manager::model_info::model_info_from_slug;
 use codex_protocol::config_types::ModelProviderAuthInfo;
+use codex_protocol::openai_models::InputModality;
 use codex_protocol::openai_models::ModelVisibility;
 use codex_protocol::openai_models::ModelsResponse;
 use pretty_assertions::assert_eq;
@@ -24,6 +25,20 @@ use wiremock::matchers::header;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
 use wiremock::matchers::query_param;
+
+#[test]
+fn provider_selection_external_id_only_model_has_no_assumed_context_capabilities() {
+    let model = model_info_for_external_id("future/id".to_string());
+
+    assert_eq!(model.slug, "future/id");
+    assert_eq!(model.visibility, ModelVisibility::List);
+    assert_eq!(model.context_window, None);
+    assert_eq!(model.max_context_window, None);
+    assert_eq!(model.auto_compact_token_limit, None);
+    assert!(!model.supports_reasoning_summary_parameter);
+    assert!(model.supported_reasoning_levels.is_empty());
+    assert_eq!(model.input_modalities, vec![InputModality::Text]);
+}
 
 #[tokio::test]
 async fn cold_resume_dispatch_target_honors_the_configured_route() {

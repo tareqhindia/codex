@@ -642,18 +642,19 @@ impl ThreadRequestProcessor {
     pub(crate) async fn select_provider_model(
         &self,
         request_id: &ConnectionRequestId,
-        thread_id: &str,
+        request: ProviderSelectionRequest<'_>,
         provider_id: &str,
         model: &str,
-        client_name: Option<String>,
-        client_version: Option<String>,
+        client_info: (Option<String>, Option<String>),
+        turn_processor: &TurnRequestProcessor,
     ) -> Result<(), JSONRPCErrorError> {
         let owner = ProviderSelectionOwner::capture(&self.auth_manager);
-        let (thread_id, thread) = self.load_thread(thread_id).await?;
+        let (thread_id, thread) = self.load_thread(request.thread_id()).await?;
         ensure_direct_input_allowed(thread.as_ref()).await?;
         let current = thread.config().await;
         owner.check()?;
-        if current.model_provider_id == provider_id && current.model.as_deref() == Some(model) {
+        if current.model_provider_id == provider_id && thread.config_snapshot().await.model == model
+        {
             self.config_manager
                 .check_thread_model_provider(&current)
                 .await
@@ -677,6 +678,10 @@ impl ThreadRequestProcessor {
                 "ephemeral threads do not support provider replacement",
             ));
         }
+        turn_processor
+            .validate_before_provider_replacement(request_id, request, &config)
+            .await?;
+        owner.check()?;
         // An empty persistent thread may not have a rollout until its first turn.
         self.thread_store
             .persist_thread(thread_id, PersistContext::Standard)
@@ -710,12 +715,9 @@ impl ThreadRequestProcessor {
             ));
         }
         owner.check()?;
-        if thread.has_active_turn().await {
-            return Err(invalid_request(
-                "wait for the active turn before switching providers",
-            ));
-        }
-        self.retire_provider_runtime(thread_id, &thread).await?;
+        let previous_listener_error = self
+            .retire_provider_runtime(thread_id, &thread, /*only_if_idle*/ true)
+            .await?;
 
         // Shutdown drains accepted settings changes before they are captured.
         let previous_model = thread.config_snapshot().await.model;
@@ -730,23 +732,28 @@ impl ThreadRequestProcessor {
             settings,
             client_mcp_extensions: client_mcp_extensions.clone(),
         };
-        let client_info = (client_name, client_version);
         let mut registered = None;
-        let Err(error) = self
-            .start_provider_runtime(
-                request_id,
-                thread_id,
-                replacement,
-                client_info.clone(),
-                &owner,
-                &mut registered,
-            )
-            .await
-        else {
-            return Ok(());
+        let mut error = if let Some(error) = previous_listener_error {
+            error
+        } else {
+            let Err(error) = self
+                .start_provider_runtime(
+                    request_id,
+                    thread_id,
+                    replacement,
+                    client_info.clone(),
+                    &owner,
+                    &mut registered,
+                )
+                .await
+            else {
+                return Ok(());
+            };
+            error
         };
         if let Some(RegisteredThreadRuntime { id, thread }) = registered.take() {
-            self.retire_provider_runtime(id, &thread)
+            let listener_error = self
+                .retire_provider_runtime(id, &thread, /*only_if_idle*/ false)
                 .await
                 .map_err(|cleanup| {
                     internal_error(format!(
@@ -754,6 +761,11 @@ impl ThreadRequestProcessor {
                         error.message, cleanup.message
                     ))
                 })?;
+            if let Some(listener_error) = listener_error {
+                error
+                    .message
+                    .push_str(&format!("; {}", listener_error.message));
+            }
         }
 
         // Rebuild the original route against current requirements, using the same
@@ -802,10 +814,16 @@ impl ThreadRequestProcessor {
                 "provider replacement failed: {}; previous runtime restore failed: {}",
                 error.message, restore_error.message
             );
-            if let Some(RegisteredThreadRuntime { id, thread }) = registered
-                && let Err(cleanup) = self.retire_provider_runtime(id, &thread).await
-            {
-                message.push_str(&format!("; runtime cleanup failed: {}", cleanup.message));
+            if let Some(RegisteredThreadRuntime { id, thread }) = registered {
+                match self
+                    .retire_provider_runtime(id, &thread, /*only_if_idle*/ false)
+                    .await
+                {
+                    Ok(None) => {}
+                    Ok(Some(cleanup)) | Err(cleanup) => {
+                        message.push_str(&format!("; runtime cleanup failed: {}", cleanup.message));
+                    }
+                }
             }
             return Err(internal_error(message));
         }
@@ -858,7 +876,8 @@ impl ThreadRequestProcessor {
         &self,
         thread_id: ThreadId,
         thread: &Arc<CodexThread>,
-    ) -> Result<(), JSONRPCErrorError> {
+        only_if_idle: bool,
+    ) -> Result<Option<JSONRPCErrorError>, JSONRPCErrorError> {
         let thread_state = self.thread_state_manager.thread_state(thread_id).await;
         let drain = {
             let state = thread_state.lock().await;
@@ -867,10 +886,28 @@ impl ThreadRequestProcessor {
                 .then(|| state.shutdown_drain.clone())
                 .flatten()
         };
-        let shutdown = wait_for_thread_shutdown(thread).await;
-        let drain_result = if matches!(shutdown, ThreadShutdownResult::Complete)
-            && let Some(mut drain) = drain
-        {
+        let shutdown = async {
+            if !thread
+                .shutdown_provider_runtime(only_if_idle)
+                .await
+                .map_err(|err| {
+                    internal_error(format!("could not retire thread {thread_id}: {err}"))
+                })?
+            {
+                return Err(invalid_request(
+                    "wait for the active turn before switching providers",
+                ));
+            }
+            Ok::<_, JSONRPCErrorError>(())
+        };
+        tokio::pin!(shutdown);
+        if let Ok(result) = tokio::time::timeout(Duration::from_secs(10), &mut shutdown).await {
+            result?;
+        } else {
+            tracing::warn!(%thread_id, "provider runtime shutdown is slow; waiting for the exact runtime to stop");
+            shutdown.await?;
+        }
+        let drain_result = if let Some(mut drain) = drain {
             match tokio::time::timeout(Duration::from_secs(10), drain.wait_for(|drained| *drained))
                 .await
             {
@@ -896,18 +933,12 @@ impl ThreadRequestProcessor {
                 .cancel_requests_for_thread(thread_id, /*error*/ None)
                 .await;
         }
-        if !matches!(shutdown, ThreadShutdownResult::Complete) {
-            return Err(internal_error(format!(
-                "provider selection failed to shut down thread {thread_id}"
-            )));
-        }
-        drain_result?;
         if removed.is_none() {
             return Err(internal_error(format!(
                 "thread {thread_id} was removed during provider selection"
             )));
         }
-        Ok(())
+        Ok(drain_result.err())
     }
 
     #[allow(clippy::too_many_arguments)]

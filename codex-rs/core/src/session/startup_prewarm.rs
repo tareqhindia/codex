@@ -484,6 +484,7 @@ async fn schedule_startup_prewarm_inner(
             .with_portable_model_history(
                 &step_context.turn.config.model_provider_id,
                 &step_context.settings.model_info.slug,
+                step_context.turn.provider.info().is_openai(),
             )
             .for_prompt(
                 &step_context.settings.model_info.input_modalities,

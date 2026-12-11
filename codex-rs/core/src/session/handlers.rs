@@ -604,6 +604,11 @@ async fn emit_thread_stop_lifecycle(sess: &Session) {
 }
 
 pub async fn shutdown(sess: &Arc<Session>, sub_id: String) -> bool {
+    let _ = shutdown_with_persistence_result(sess, sub_id).await;
+    true
+}
+
+async fn shutdown_with_persistence_result(sess: &Arc<Session>, sub_id: String) -> CodexResult<()> {
     shutdown_session_runtime(sess).await;
     info!("Shutting down Codex instance");
     let history = sess.clone_history().await;
@@ -620,9 +625,13 @@ pub async fn shutdown(sess: &Arc<Session>, sub_id: String) -> bool {
 
     // Gracefully flush and shutdown thread persistence on session end so tests
     // that inspect durable state do not race with the background writer.
+    let mut persistence_result = Ok(());
     if let Some(live_thread) = sess.live_thread()
         && let Err(e) = live_thread.shutdown().await
     {
+        persistence_result = Err(CodexErr::Fatal(
+            "failed to close thread persistence".to_string(),
+        ));
         sess.services.local_agent_runtime.record_shutdown_failure(
             AgentTreeShutdownFailure::operation_failed(
                 "session_shutdown",
@@ -654,7 +663,7 @@ pub async fn shutdown(sess: &Arc<Session>, sub_id: String) -> bool {
         .rollout_thread_trace
         .record_ended(codex_rollout_trace::RolloutStatus::Completed);
     sess.deliver_event_raw(event).await;
-    true
+    persistence_result
 }
 
 pub async fn review(
@@ -1110,6 +1119,29 @@ pub(super) async fn submission_loop(
                     false
                 }
                 Op::Shutdown => shutdown(&sess, sub.id.clone()).await,
+                Op::ShutdownProviderRuntime { only_if_idle, reply } => {
+                    let admitted = {
+                        let active_turn = sess.active_turn.lock().await;
+                        if !reply.is_closed()
+                            && (!only_if_idle
+                                || (active_turn.is_none() && !sess.turn_starts_closed()))
+                        {
+                            sess.retiring_for_provider_replacement
+                                .store(true, std::sync::atomic::Ordering::Release);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if admitted {
+                        let outcome = shutdown_with_persistence_result(&sess, sub.id.clone()).await;
+                        let _ = reply.send(outcome.map(|()| true));
+                        true
+                    } else {
+                        let _ = reply.send(Ok(false));
+                        false
+                    }
+                }
                 Op::Review { review_request } => {
                     review(&sess, &config, sub.id.clone(), review_request).await;
                     false

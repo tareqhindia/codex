@@ -101,6 +101,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
             let mut history = sess.clone_history().await.with_portable_model_history(
                 &turn_context.config.model_provider_id,
                 &model_info.slug,
+                turn_context.provider.info().is_openai(),
             );
             let input_goal_ids = UserGoalUpdate::message_ids(history.raw_items());
             let tools_in_history = step_context.incremental_tools_feature().is_some()
@@ -397,6 +398,7 @@ pub(crate) async fn capture_background_input(
     snapshot = snapshot.with_portable_model_history(
         &step_context.turn.config.model_provider_id,
         &step_context.settings.model_info.slug,
+        step_context.turn.provider.info().is_openai(),
     );
     trim_function_call_history_to_fit_context_window(
         &mut snapshot,

@@ -659,19 +659,6 @@ pub(crate) async fn run_turn(
             sess.record_reasoning_effort_override(step_context.as_ref())
                 .await;
 
-            if super::turn_guard::compact_if_needed(
-                &sess,
-                &step_context,
-                super::turn_guard::GuardTrigger::Prevention,
-            )
-            .await?
-            {
-                client_session = sess.services.model_client.new_session();
-                if run_pending_session_start_hooks(&sess, &turn_context, &cancellation_token).await
-                {
-                    return Ok(None);
-                }
-            }
             // Construct the input that we will send to the model.
             let sampling_request_input = SamplingInput::capture(&sess, &turn_context)
                 .instrument(trace_span!("run_turn.prepare_sampling_request_input"))
@@ -2250,6 +2237,26 @@ async fn run_sampling_request(
         // Running code-mode cells can request review while this response is in flight.
         // Keep the latest received ID until response.created replaces it.
         let first_attempt = initial_input.is_some();
+        // A retry can reach the request limit before the next turn or tool step.
+        if !preempt.is_cancelled()
+            && !cancellation_token.is_cancelled()
+            && super::turn_guard::compact_if_needed(
+                &sess,
+                &step_context,
+                super::turn_guard::GuardTrigger::Prevention,
+            )
+            .await?
+        {
+            initial_input = None;
+            *client_session = sess.services.model_client.new_session();
+            base_instructions = sess.get_prompt_base_instructions().await;
+            incremental_tools = sess
+                .current_window_uses_incremental_tools(&step_context)
+                .await;
+            if run_pending_session_start_hooks(&sess, &turn_context, &cancellation_token).await {
+                return Ok(None);
+            }
+        }
         let mut input = if let Some(input) = initial_input.take() {
             input
         } else {
@@ -2264,6 +2271,7 @@ async fn run_sampling_request(
                 .with_portable_model_history(
                     &turn_context.config.model_provider_id,
                     &step_context.settings.model_info.slug,
+                    turn_context.provider.info().is_openai(),
                 )
                 .for_prompt_annotated(modalities, sess.services.image_store.as_ref())
                 .await;

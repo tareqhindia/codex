@@ -719,6 +719,11 @@ async fn start_if_idle(
                 reason: NotSubmittedReason::NotIdle,
             });
         }
+        if session.turn_starts_closed() {
+            return Ok(TurnInputSubmission::NotSubmitted {
+                reason: NotSubmittedReason::ServerDraining,
+            });
+        }
         // Idle observers can retry a failed turn. Check before reserving so a permanent
         // stop cannot create a loop of new turns that never reach the provider.
         if kind != TurnStartKind::User {

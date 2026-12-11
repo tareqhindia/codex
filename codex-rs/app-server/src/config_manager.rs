@@ -442,6 +442,7 @@ impl ConfigManager {
                 "The requested model was not selected by the effective configuration.",
             ));
         }
+        config.validate_windows_mxc_requirement()?;
         self.check_thread_model_provider(&config).await?;
         Ok(config)
     }
@@ -472,6 +473,14 @@ impl ConfigManager {
         // Existing threads retain their session route; only managed
         // requirements can invalidate it.
         let requirements = self.load_managed_requirements().await?;
+        Self::check_thread_model_provider_with_requirements(current, &requirements)?;
+        Ok(requirements)
+    }
+
+    pub(crate) fn check_thread_model_provider_with_requirements(
+        current: &Config,
+        requirements: &ConfigRequirementsToml,
+    ) -> std::io::Result<()> {
         requirements.check_model_provider(&current.model_provider_id)?;
         let managed_openai = requirements.allowed_model_providers.is_some()
             && current.model_provider_id == OPENAI_PROVIDER_ID;
@@ -538,11 +547,12 @@ impl ConfigManager {
                     model_provider: current.model_provider_id.clone(),
                     required_model_provider: requirements
                         .model_provider
+                        .clone()
                         .unwrap_or_else(|| current.model_provider_id.clone()),
                 },
             ));
         }
-        Ok(requirements)
+        Ok(())
     }
 
     /// Load local policy before auth, then fetch the account's cloud configuration.

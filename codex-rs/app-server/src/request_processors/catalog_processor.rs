@@ -24,6 +24,7 @@ pub(crate) struct CatalogRequestProcessor {
     pub(super) config: Arc<Config>,
     pub(super) config_manager: ConfigManager,
     model_catalog: Arc<ModelCatalog>,
+    mixed_model_picker: bool,
 }
 
 fn picker_models(
@@ -167,6 +168,8 @@ impl CatalogRequestProcessor {
             config,
             config_manager,
             model_catalog,
+            mixed_model_picker: std::env::var("CODEX_RESCUE_MIXED_MODEL_PICKER")
+                .is_ok_and(|value| value == "1"),
         }
     }
 
@@ -222,7 +225,7 @@ impl CatalogRequestProcessor {
         let presets = self
             .provider_model_presets(requested_provider, Arc::clone(&config), models_manager)
             .await?;
-        let alternatives = if requested_provider.is_none() {
+        let alternatives = if self.mixed_model_picker && requested_provider.is_none() {
             self.picker_alternatives(&primary_provider).await
         } else {
             Vec::new()
@@ -241,7 +244,7 @@ impl CatalogRequestProcessor {
             return Self::page_models(params, models).map(|response| Some(response.into()));
         }
 
-        let mut models = picker_models(&primary_provider, presets, include_hidden, true);
+        let mut alternative_catalogs = Vec::new();
         let additional = futures::stream::iter(alternatives)
             .map(|provider_id| async move {
                 self.alternative_picker_models(&provider_id, include_hidden)
@@ -250,8 +253,8 @@ impl CatalogRequestProcessor {
             .buffered(3);
         tokio::pin!(additional);
         while let Some(result) = additional.next().await {
-            if let Ok(rows) = result {
-                models.extend(rows);
+            if let Ok(catalog) = result {
+                alternative_catalogs.push(catalog);
             }
         }
         if auth_changes.borrow().owner_generation != owner_generation {
@@ -260,16 +263,34 @@ impl CatalogRequestProcessor {
             ));
         }
         // A managed edit can also change the registry without changing the account.
-        // The primary route must still be valid after other catalogs have completed.
-        self.config_manager
-            .check_thread_model_provider(&config)
+        // Check every route against one current snapshot before returning any rows.
+        let requirements = self
+            .config_manager
+            .load_managed_requirements()
             .await
             .map_err(|err| config_load_error(&err))?;
+        ConfigManager::check_thread_model_provider_with_requirements(&config, &requirements)
+            .map_err(|err| config_load_error(&err))?;
+        let alternative_models: Vec<Model> = alternative_catalogs
+            .into_iter()
+            .filter(|(config, _)| {
+                ConfigManager::check_thread_model_provider_with_requirements(config, &requirements)
+                    .is_ok()
+            })
+            .flat_map(|(_, rows)| rows)
+            .collect();
         if auth_changes.borrow().owner_generation != owner_generation {
             return Err(invalid_request(
                 "Account changed while loading model catalogs; retry",
             ));
         }
+        let models = if alternative_models.is_empty() {
+            supported_models(presets, include_hidden)
+        } else {
+            let mut models = picker_models(&primary_provider, presets, include_hidden, true);
+            models.extend(alternative_models);
+            models
+        };
         Self::page_models(params, models).map(|response| Some(response.into()))
     }
 
@@ -298,7 +319,7 @@ impl CatalogRequestProcessor {
         &self,
         provider_id: &str,
         include_hidden: bool,
-    ) -> Result<Vec<Model>, JSONRPCErrorError> {
+    ) -> Result<(Arc<Config>, Vec<Model>), JSONRPCErrorError> {
         let (config, models_manager) = self.model_catalog_for_provider(Some(provider_id)).await?;
         let presets = self
             .provider_model_presets(Some(provider_id), Arc::clone(&config), models_manager)
@@ -307,7 +328,10 @@ impl CatalogRequestProcessor {
             .check_thread_model_provider(&config)
             .await
             .map_err(|err| config_load_error(&err))?;
-        Ok(picker_models(provider_id, presets, include_hidden, false))
+        Ok((
+            config,
+            picker_models(provider_id, presets, include_hidden, false),
+        ))
     }
 
     async fn model_catalog_for_provider(

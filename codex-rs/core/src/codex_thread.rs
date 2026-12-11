@@ -519,6 +519,23 @@ impl CodexThread {
         self.io.shutdown_and_wait().await
     }
 
+    /// Retire a provider runtime and confirm its durable history closed before replacement.
+    pub async fn shutdown_provider_runtime(&self, only_if_idle: bool) -> CodexResult<bool> {
+        let (reply, outcome) = oneshot::channel();
+        self.submit(Op::ShutdownProviderRuntime {
+            only_if_idle,
+            reply,
+        })
+        .await?;
+        let outcome = outcome
+            .await
+            .map_err(|_| CodexErr::Fatal("provider runtime shutdown reply was lost".to_string()))?;
+        if !matches!(outcome, Ok(false)) {
+            self.wait_until_terminated().await;
+        }
+        outcome
+    }
+
     /// Wait until the underlying session loop has terminated.
     pub async fn wait_until_terminated(&self) {
         self.io.session_loop_termination.clone().await;

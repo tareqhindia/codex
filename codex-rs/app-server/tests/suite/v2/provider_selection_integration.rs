@@ -4,9 +4,11 @@ use codex_app_server_protocol::ThreadCompactStartParams;
 use codex_app_server_protocol::ThreadCompactStartResponse;
 use codex_app_server_protocol::ThreadResumeParams;
 use codex_app_server_protocol::ThreadResumeResponse;
+use codex_app_server_protocol::TurnToolOutput;
 use codex_config::types::AuthCredentialsStoreMode;
 use codex_login::AuthKeyringBackendKind;
 use codex_login::login_with_api_key;
+use codex_protocol::models::FunctionCallOutputBody;
 use pretty_assertions::assert_eq;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -205,7 +207,10 @@ async fn provider_selection_same_thread_round_trips_compact_and_restart() -> Res
     write_models_cache(codex_home.path())?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
-        .with_env_overrides(&[("OPENAI_API_KEY", None)])
+        .with_env_overrides(&[
+            ("OPENAI_API_KEY", None),
+            ("CODEX_RESCUE_MIXED_MODEL_PICKER", Some("1")),
+        ])
         .build_initialized_with_timeout(WAIT)
         .await?;
     // TestAppServer may normalize attribution settings when it sees auth.json.
@@ -252,6 +257,68 @@ async fn provider_selection_same_thread_round_trips_compact_and_restart() -> Res
     let official_model = official_selector
         .strip_prefix("codex-provider:openai:")
         .expect("native model selector");
+
+    let rejected_settings = mcp
+        .send_thread_settings_update_request(ThreadSettingsUpdateParams {
+            thread_id: thread.id.clone(),
+            model: Some(official_selector.clone()),
+            permissions: Some("default".to_string()),
+            sandbox_policy: Some(SandboxPolicy::ReadOnly {
+                network_access: false,
+            }),
+            ..Default::default()
+        })
+        .await?;
+    let error = timeout(
+        WAIT,
+        mcp.read_stream_until_error_message(RequestId::Integer(rejected_settings)),
+    )
+    .await??;
+    assert!(
+        error
+            .error
+            .message
+            .contains("`permissions` cannot be combined")
+    );
+
+    let rejected_turn = mcp
+        .send_turn_start_request(TurnStartParams {
+            thread_id: thread.id.clone(),
+            model: Some(official_selector.clone()),
+            input: vec![V2UserInput::Text {
+                text: "rejected input".to_string(),
+                text_elements: Vec::new(),
+            }],
+            tool_output: Some(Box::new(TurnToolOutput {
+                name: "fixture_tool".to_string(),
+                namespace: None,
+                output: FunctionCallOutputBody::Text("unexpected tool output".to_string()),
+                retain: false,
+            })),
+            ..Default::default()
+        })
+        .await?;
+    let error = timeout(
+        WAIT,
+        mcp.read_stream_until_error_message(RequestId::Integer(rejected_turn)),
+    )
+    .await??;
+    assert!(
+        error
+            .error
+            .message
+            .contains("`toolOutput` cannot be combined")
+    );
+    let id = mcp
+        .send_thread_read_request(ThreadReadParams {
+            thread_id: thread.id.clone(),
+            include_turns: true,
+        })
+        .await?;
+    let read: ThreadReadResponse = timeout(WAIT, mcp.read_response(id)).await??;
+    assert_eq!(read.thread.model_provider, thread.model_provider);
+    assert_eq!(read.thread.turns.len(), 1);
+
     for _ in 0..3 {
         for (provider, native_model) in [
             ("omniai", "mock-model"),
@@ -324,7 +391,10 @@ async fn provider_selection_same_thread_round_trips_compact_and_restart() -> Res
     drop(mcp);
     let mut restarted = TestAppServer::builder()
         .with_codex_home(codex_home.path())
-        .with_env_overrides(&[("OPENAI_API_KEY", None)])
+        .with_env_overrides(&[
+            ("OPENAI_API_KEY", None),
+            ("CODEX_RESCUE_MIXED_MODEL_PICKER", Some("1")),
+        ])
         .build_initialized_with_timeout(WAIT)
         .await?;
     let id = restarted
