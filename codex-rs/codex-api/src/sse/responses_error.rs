@@ -85,6 +85,15 @@ pub(super) fn parse_failed_response(response: Option<Value>) -> ApiError {
                 retry_after,
             }
         }
+        Some("session_turn_limit_exceeded") => ApiError::Retryable {
+            // Preserve the exact machine code before the API bridge discards the envelope.
+            message: serde_json::json!({"error": {
+                "code": "session_turn_limit_exceeded",
+                "message": error.message,
+            }})
+            .to_string(),
+            retry_after: retry_after_header,
+        },
         _ => ApiError::Retryable {
             message: error.message.unwrap_or_default(),
             retry_after: retry_after_header,

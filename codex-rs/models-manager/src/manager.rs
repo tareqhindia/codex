@@ -94,6 +94,12 @@ pub trait ModelsEndpointClient: fmt::Debug + Send + Sync {
         false
     }
 
+    /// Whether a configured Responses endpoint supplies its own entitlement catalog.
+    fn supports_responses_model_catalog(&self) -> bool {
+        false
+    }
+
+    /// Whether this custom provider can serve a Codex catalog using its gateway credentials.
     /// Whether this custom provider can serve a Codex catalog using its gateway credentials.
     fn supports_gateway_catalog(&self) -> bool {
         false
@@ -413,6 +419,11 @@ impl ModelCatalogSettings {
         }
     }
 
+    pub fn without_cache(mut self) -> Self {
+        self.cache = None;
+        self
+    }
+
     pub fn set_api_key_model_discovery_enabled(&self, enabled: bool) {
         *self
             .live_discovery
@@ -520,6 +531,10 @@ impl OpenAiModelsManager {
     /// Clear the bundled seed before sharing it; the existing auth identity must be retained.
     pub fn with_provider_catalog(mut self) -> Self {
         self.catalog_source = CatalogSource::ExplicitProvider(Mutex::new(()));
+        if self.endpoint_client.supports_responses_model_catalog() {
+            // An entitlement snapshot is valid only for this provider runtime.
+            self.settings = self.settings.without_cache();
+        }
         self.remote_models.get_mut().entry.models.clear();
         self
     }
@@ -836,7 +851,9 @@ impl OpenAiModelsManager {
                 &[("result", result)],
             );
         }
-        if let Some(identity) = matched_identity {
+        if let Some(identity) = matched_identity
+            && !self.endpoint_client.supports_responses_model_catalog()
+        {
             if let Some(cache) = self.settings.cache.as_ref()
                 && let Err(err) = cache
                     .refresh_ttl(&crate::client_version_to_whole(), identity, &etag)
@@ -876,6 +893,13 @@ impl OpenAiModelsManager {
         http_client_factory: &HttpClientFactory,
     ) -> CoreResult<Resolution> {
         let _refresh_guard = self.catalog_source.refresh_lock().await;
+        if self.endpoint_client.supports_responses_model_catalog()
+            && mode == CatalogLoadMode::Refresh(RefreshStrategy::Offline)
+        {
+            let mut current = self.remote_models.write().await;
+            self.clear_responses_catalog(&mut current);
+            return Ok(Resolution::Snapshot);
+        }
         // API-key discovery must be enabled and supported before reusing a remote catalog.
         // Otherwise even a matching cache from an earlier run would bypass bundled-only behavior.
         // Command-auth providers retain their existing discovery behavior.
@@ -942,6 +966,13 @@ impl OpenAiModelsManager {
         {
             Ok(response) => response,
             Err(error) => {
+                if self.endpoint_client.supports_responses_model_catalog() {
+                    let mut current = self.remote_models.write().await;
+                    if request_identity == self.endpoint_client.identity() {
+                        self.clear_responses_catalog(&mut current);
+                    }
+                    return Err(error);
+                }
                 // A failed fetch is not an authoritative empty catalog. Keep the last
                 // successful snapshot (and its original freshness) unless access was
                 // explicitly rejected. Provider/auth identity checks still govern reuse.
@@ -1045,6 +1076,16 @@ impl OpenAiModelsManager {
         }
     }
 
+    fn clear_responses_catalog(&self, current: &mut CatalogState) {
+        current.entry.fetched_at = DateTime::<Utc>::MIN_UTC;
+        current.entry.models.clear();
+        current.entry.etag = None;
+        current.provider_model_ids.clear();
+        current.initialized = false;
+        current.generation = current.generation.wrapping_add(1);
+        self.catalog_updates.send_replace(None);
+    }
+
     fn supports_api_key_discovery(&self) -> bool {
         self.endpoint_client.supports_api_key_models()
             && !self.endpoint_client.has_command_auth()
@@ -1069,6 +1110,7 @@ impl OpenAiModelsManager {
 
     async fn should_refresh_models(&self) -> bool {
         self.endpoint_client.supports_gateway_catalog()
+            || self.endpoint_client.supports_responses_model_catalog()
             || self.endpoint_client.uses_codex_backend().await
             || self.endpoint_client.has_command_auth()
             || self.supports_api_key_discovery()

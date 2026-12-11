@@ -2,6 +2,8 @@ use super::*;
 use pretty_assertions::assert_eq;
 
 fn provider(extra: &str) -> ModelProviderInfo {
+    auto_compact_request_interval: None,
+    auto_compact_context_percent: None,
     toml::from_str(&format!(
         r#"
 base_url = "https://gateway.example.test/v1"

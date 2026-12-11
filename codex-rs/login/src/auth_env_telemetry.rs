@@ -59,6 +59,8 @@ mod tests {
     #[test]
     fn collect_auth_env_telemetry_buckets_provider_env_key_name() {
         let provider = ModelProviderInfo {
+            auto_compact_request_interval: None,
+            auto_compact_context_percent: None,
             name: "Custom".to_string(),
             base_url: None,
             model_catalog_url: None,

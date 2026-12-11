@@ -76,6 +76,8 @@ name = "Ollama"
 base_url = "http://localhost:11434/v1"
         "#;
     let expected_provider = ModelProviderInfo {
+        auto_compact_request_interval: None,
+        auto_compact_context_percent: None,
         name: "Ollama".into(),
         base_url: Some("http://localhost:11434/v1".into()),
         model_catalog_url: None,
@@ -117,6 +119,8 @@ env_key = "AZURE_OPENAI_API_KEY"
 query_params = { api-version = "2025-04-01-preview" }
         "#;
     let expected_provider = ModelProviderInfo {
+        auto_compact_request_interval: None,
+        auto_compact_context_percent: None,
         name: "Azure".into(),
         base_url: Some("https://xxxxx.openai.azure.com/openai".into()),
         model_catalog_url: None,
@@ -162,6 +166,8 @@ env_http_headers = { "X-Example-Env-Header" = "EXAMPLE_ENV_VAR" }
 supports_standalone_web_search = true
         "#;
     let expected_provider = ModelProviderInfo {
+        auto_compact_request_interval: None,
+        auto_compact_context_percent: None,
         name: "Example".into(),
         base_url: Some("https://example.com".into()),
         model_catalog_url: None,
@@ -354,6 +360,8 @@ fn test_create_amazon_bedrock_provider() {
     assert_eq!(
         ModelProviderInfo::create_amazon_bedrock_provider(/*aws*/ None),
         ModelProviderInfo {
+            auto_compact_request_interval: None,
+            auto_compact_context_percent: None,
             name: "Amazon Bedrock".to_string(),
             base_url: None,
             model_catalog_url: None,
@@ -1111,5 +1119,15 @@ fn cyber_access_program_capability_uses_provider_identity_and_explicit_overrides
                 toml::from_str(&toml::to_string(&provider).unwrap()).unwrap();
             assert_eq!(round_trip, provider);
         }
+    }
+}
+
+#[test]
+fn auto_compact_context_percent_is_bounded() {
+    let provider: ModelProviderInfo = toml::from_str("auto_compact_context_percent = 50").expect("the 50 percent provider config must parse");
+    assert_eq!(provider.auto_compact_context_percent, Some(50));
+    for value in [0, 101] {
+        let config = format!("auto_compact_context_percent = {value}");
+        assert!(toml::from_str::<ModelProviderInfo>(&config).is_err());
     }
 }

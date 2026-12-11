@@ -10,6 +10,8 @@ use codex_protocol::openai_models::ModelsResponse;
 use http::HeaderMap;
 use http::Method;
 use http::header::ETAG;
+use serde::Deserialize;
+use serde_json::Value;
 use std::sync::Arc;
 use url::Url;
 
@@ -122,7 +124,107 @@ impl<T: HttpTransport> ModelsClient<T> {
 
         Ok((resp.body, header_etag))
     }
+    /// Reads a configured external provider's rich Codex or standard OpenAI model catalog.
+    /// The caller supplies native fallback metadata for entries that advertise only an ID.
+    /// Official discovery continues to use the strict `list_models` decoder.
+    pub async fn list_external_models(
+        &self,
+        request_url: String,
+        extra_headers: HeaderMap,
+        model_from_id: impl Fn(String) -> ModelInfo,
+    ) -> Result<(Vec<ModelInfo>, Option<String>), ApiError> {
+        let (body, header_etag) = self
+            .list_models_raw(request_url, extra_headers, Some(1024 * 1024))
+            .await?;
+        let mut response: Value = serde_json::from_slice(&body).map_err(|error| {
+            ApiError::Stream(format!(
+                "failed to decode external model catalog JSON: {:?} at line {} column {}",
+                error.classify(),
+                error.line(),
+                error.column()
+            ))
+        })?;
+        let models = if response.get("models").and_then(Value::as_array).is_some()
+            || (response.get("models").is_some()
+                && response.get("data").and_then(Value::as_array).is_none())
+        {
+            // ModelInfo permits missing instructions, and external providers may
+            // advertise rich metadata without Codex-specific prompt text. The
+            // native ModelsResponse deserializer requires one of its instruction
+            // fields, so add the same empty fallback that get_model_instructions
+            // already uses for a missing template. Keep list_models strict for
+            // the official provider.
+            add_external_instruction_fallbacks(&mut response)?;
+            let ModelsResponse { models } = serde_json::from_value(response).map_err(|_| ApiError::Stream("invalid external Codex model catalog".to_string()))?;
+            models
+        } else if response.get("data").is_some() {
+            let ExternalOpenAiModelsResponse { data } =
+                serde_json::from_value(response).map_err(|_| ApiError::Stream("invalid external OpenAI model catalog".to_string()))?;
+            if data.iter().any(|model| model.id.trim().is_empty()) {
+                return Err(ApiError::Stream(
+                    "external model catalog contains an empty ID".to_string(),
+                ));
+            }
+            data.into_iter()
+                .map(|model| model_from_id(model.id))
+                .collect()
+        } else {
+            return Err(ApiError::Stream(
+                "external model catalog must contain a `models` or `data` array".to_string(),
+            ));
+        };
+        Ok((models, header_etag))
+    }
+
 }
+
+fn add_external_instruction_fallbacks(response: &mut Value) -> Result<(), ApiError> {
+    let models = response
+        .get_mut("models")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| {
+            ApiError::Stream(
+                "external Codex model catalog must contain a `models` array".to_string(),
+            )
+        })?;
+
+    for (index, model) in models.iter_mut().enumerate() {
+        let Some(model) = model.as_object_mut() else {
+            return Err(ApiError::Stream(format!(
+                "external Codex model at index {index} must be an object"
+            )));
+        };
+        let has_model_instructions = model
+            .get("model_messages")
+            .and_then(Value::as_object)
+            .and_then(|messages| messages.get("instructions_template"))
+            .is_some_and(|instructions| !instructions.is_null());
+        let has_legacy_instructions = model
+            .get("base_instructions")
+            .is_some_and(|instructions| !instructions.is_null());
+        if !has_model_instructions && !has_legacy_instructions {
+            model.insert(
+                "base_instructions".to_string(),
+                Value::String(String::new()),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct ExternalOpenAiModelsResponse {
+    data: Vec<ExternalModelId>,
+}
+
+#[derive(Deserialize)]
+struct ExternalModelId {
+    id: String,
+}
+
+#[cfg(test)]
+#[path = "external_models_tests.rs"]
+mod external_models_tests;
 
 #[cfg(test)]
 mod tests {

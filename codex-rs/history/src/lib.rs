@@ -77,10 +77,22 @@ pub struct GuardianMcpHandoff {
     pub recipient: Option<codex_protocol::AgentPath>,
 }
 
+/// Model runtime that actually produced an opaque response item. This is host-only
+/// provenance, not a provider preference or a model-visible response property.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
+pub struct ModelHistoryOrigin {
+    pub model_provider: String,
+    pub model: String,
+}
+
 /// Metadata owned by the Codex harness and persisted with a response item.
 ///
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
 pub struct CodexHarnessMetadata {
+    /// Interpreter for opaque fields of this exact response item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opaque_model_origin: Option<ModelHistoryOrigin>,
+
     /// Realtime provenance for an accepted ordinary turn input. Never model-visible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub realtime_handoff: Option<Box<RealtimeHandoffMetadata>>,

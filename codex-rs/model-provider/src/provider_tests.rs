@@ -61,6 +61,8 @@ fn test_codex_home() -> std::path::PathBuf {
 
 fn provider_for(base_url: String) -> ModelProviderInfo {
     ModelProviderInfo {
+        auto_compact_request_interval: None,
+        auto_compact_context_percent: None,
         name: "mock".into(),
         base_url: Some(base_url),
         model_catalog_url: None,

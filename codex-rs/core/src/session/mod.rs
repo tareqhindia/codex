@@ -311,6 +311,7 @@ pub(crate) mod time_reminder;
 mod token_budget;
 pub(crate) mod turn;
 pub(crate) mod turn_context;
+pub(crate) mod turn_guard;
 mod turn_input;
 mod turn_suspension;
 mod world_state;
@@ -2140,6 +2141,10 @@ impl Session {
         } = self
             .reconstruct_history_from_rollout(turn_context, rollout_items)
             .await;
+        let legacy_opaque_model_origin =
+            crate::context_manager::model_history_portability::legacy_model_history_origin(
+                rollout_items,
+            );
         // An automatic turn can have a persisted routing override without establishing the
         // user-turn context baseline. Recover its own latest context by surviving turn ID.
         let restored_turn_routing = turn_attribution.as_ref().and_then(|turn| {
@@ -2195,6 +2200,9 @@ impl Session {
                 reference_context_item,
                 HistoryReplacement::Reset,
             );
+            state
+                .history
+                .restore_legacy_opaque_model_origin(legacy_opaque_model_origin);
             state.history.restored_through_sequence = state.history.input_sequence();
             state
                 .history

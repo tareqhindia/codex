@@ -91,7 +91,9 @@ async fn build_and_install_compaction(
     let turn_context = &step_context.turn;
     if let Some(candidate) = &candidate
         && (candidate.model_info.slug != step_context.settings.model_info.slug
-            || candidate.model_info.comp_hash != step_context.settings.model_info.comp_hash)
+            || candidate.model_info.comp_hash != step_context.settings.model_info.comp_hash
+            || candidate.attempt.opaque_model_origin.model_provider
+                != step_context.turn.config.model_provider_id)
     {
         return Ok(false);
     }
@@ -201,6 +203,7 @@ async fn build_and_install_compaction(
         prompt_input,
         prompt_input_metadata,
         compaction_output,
+        opaque_model_origin,
         compaction_response_id,
         token_usage,
         owned_client_session: _owned_client_session,
@@ -210,7 +213,7 @@ async fn build_and_install_compaction(
     {
         analytics_details.active_context_tokens_before = Some(usage.input_tokens);
     }
-    let (compacted_history, retained_images) = build_v2_compacted_history(
+    let (mut compacted_history, retained_images) = build_v2_compacted_history(
         &ActiveInputContext::from_history(&sess.clone_history().await),
         (prompt_input, prompt_input_metadata),
         compaction_output,
@@ -223,6 +226,19 @@ async fn build_and_install_compaction(
         },
         crate::session::file_audio::snapshot(sess).await.as_ref(),
     );
+    // The new checkpoint is last among compaction items. Its producer can
+    // differ from the replacement context when native compaction falls back.
+    if let Some(checkpoint) = compacted_history.iter_mut().rev().find(|envelope| {
+        matches!(
+            envelope.item,
+            ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
+        )
+    }) {
+        checkpoint
+            .metadata
+            .get_or_insert_default()
+            .opaque_model_origin = Some(opaque_model_origin);
+    }
     let reviewer_compaction_hash = reviewer_compaction_hash(sess, turn_context).await;
     let installed = if let Some((prefix, model_info, cutoff_world_state)) = prefix {
         let (initial_context, world_state_baseline) = sess

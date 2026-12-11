@@ -1,8 +1,16 @@
 use super::*;
 use crate::model_catalog::ModelCatalog;
+use crate::models::provider_model_from_preset;
+use codex_app_server_protocol::Model;
+use codex_app_server_protocol::ModelProviderListParams;
 use codex_config::ConfigPathContext;
 use codex_core::config::permission_profile_catalog;
 use codex_hooks::HookListEntryHandler;
+use codex_model_provider_info::OPENAI_PROVIDER_ID;
+use codex_model_provider_info::built_in_model_providers;
+use codex_models_manager::manager::RefreshStrategy;
+use codex_models_manager::manager::SharedModelsManager;
+use codex_protocol::openai_models::ModelPreset;
 use codex_utils_absolute_path::AbsolutePathBufGuard;
 use codex_utils_path_uri::PathConvention;
 use codex_utils_path_uri::PathUri;
@@ -16,6 +24,29 @@ pub(crate) struct CatalogRequestProcessor {
     pub(super) config: Arc<Config>,
     pub(super) config_manager: ConfigManager,
     model_catalog: Arc<ModelCatalog>,
+}
+
+fn picker_models(
+    provider_id: &str,
+    presets: Vec<ModelPreset>,
+    include_hidden: bool,
+    primary: bool,
+) -> Vec<Model> {
+    presets
+        .into_iter()
+        .filter(|preset| include_hidden || preset.show_in_picker)
+        .map(|preset| {
+            let is_default = primary && preset.is_default;
+            let official_label =
+                (provider_id == OPENAI_PROVIDER_ID).then(|| preset.display_name.to_string());
+            let mut model = provider_model_from_preset(provider_id, preset);
+            model.is_default = is_default;
+            if let Some(label) = official_label {
+                model.display_name = label;
+            }
+            model
+        })
+        .collect()
 }
 
 const SKILLS_LIST_CWD_CONCURRENCY: usize = 5;
@@ -179,29 +210,132 @@ impl CatalogRequestProcessor {
         &self,
         params: ModelListParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        let (config, models_manager) = match params.model_provider.as_deref() {
-            None => self
+        let requested_provider = params.model_provider.as_deref();
+        let auth_changes = self.thread_manager.auth_manager().auth_change_state_receiver();
+        let owner_generation = auth_changes.borrow().owner_generation;
+        let (config, models_manager) = self.model_catalog_for_provider(requested_provider).await?;
+        let primary_provider = config.model_provider_id.clone();
+        let include_hidden = params.include_hidden.unwrap_or(false);
+        let presets = self
+            .provider_model_presets(requested_provider, Arc::clone(&config), models_manager)
+            .await?;
+        let alternatives = if requested_provider.is_none() {
+            self.picker_alternatives(&primary_provider).await
+        } else {
+            Vec::new()
+        };
+        if alternatives.is_empty() {
+            self.config_manager
+                .check_thread_model_provider(&config)
+                .await
+                .map_err(|err| config_load_error(&err))?;
+            if auth_changes.borrow().owner_generation != owner_generation {
+                return Err(invalid_request("Account changed while loading model catalogs; retry"));
+            }
+            let models = supported_models(presets, include_hidden);
+            return Self::page_models(params, models).map(|response| Some(response.into()));
+        }
+
+        let mut models = picker_models(&primary_provider, presets, include_hidden, true);
+        let additional = futures::stream::iter(alternatives)
+            .map(|provider_id| async move {
+                self.alternative_picker_models(&provider_id, include_hidden)
+                    .await
+            })
+            .buffered(3);
+        tokio::pin!(additional);
+        while let Some(result) = additional.next().await {
+            if let Ok(rows) = result {
+                models.extend(rows);
+            }
+        }
+        if auth_changes.borrow().owner_generation != owner_generation {
+            return Err(invalid_request("Account changed while loading model catalogs; retry"));
+        }
+        // A managed edit can also change the registry without changing the account.
+        // The primary route must still be valid after other catalogs have completed.
+        self.config_manager
+            .check_thread_model_provider(&config)
+            .await
+            .map_err(|err| config_load_error(&err))?;
+        if auth_changes.borrow().owner_generation != owner_generation {
+            return Err(invalid_request("Account changed while loading model catalogs; retry"));
+        }
+        Self::page_models(params, models).map(|response| Some(response.into()))
+    }
+
+    async fn picker_alternatives(&self, primary_provider: &str) -> Vec<String> {
+        // The native registry excludes managed-denied IDs before we initialize
+        // a provider. A registry error leaves the validated primary path intact.
+        let Ok(providers) = self
+            .config_manager
+            .model_provider_list(ModelProviderListParams {})
+            .await
+        else {
+            return Vec::new();
+        };
+        let builtins = built_in_model_providers(/*openai_base_url*/ None);
+        providers
+            .data
+            .into_iter()
+            .map(|provider| provider.id)
+            .filter(|id| {
+                id != primary_provider
+                    && (id == OPENAI_PROVIDER_ID || !builtins.contains_key(id))
+            })
+            .collect()
+    }
+
+    async fn alternative_picker_models(
+        &self,
+        provider_id: &str,
+        include_hidden: bool,
+    ) -> Result<Vec<Model>, JSONRPCErrorError> {
+        let (config, models_manager) = self.model_catalog_for_provider(Some(provider_id)).await?;
+        let presets = self
+            .provider_model_presets(Some(provider_id), Arc::clone(&config), models_manager)
+            .await?;
+        self.config_manager
+            .check_thread_model_provider(&config)
+            .await
+            .map_err(|err| config_load_error(&err))?;
+        Ok(picker_models(provider_id, presets, include_hidden, false))
+    }
+
+    async fn model_catalog_for_provider(
+        &self,
+        provider_id: Option<&str>,
+    ) -> Result<(Arc<Config>, SharedModelsManager), JSONRPCErrorError> {
+        let Some(provider_id) = provider_id else {
+            return self
                 .model_catalog
                 .current()
                 .await
-                .map_err(|err| config_load_error(&err))?,
-            Some(provider_id) => {
-                if let Some(active) = self.model_catalog.current_for_provider(provider_id).await {
-                    active
-                } else {
-                    let config =
-                        config_for_provider(&self.config_manager, Some(provider_id)).await?;
-                    // A named catalog must not replace the default provider's disk cache.
-                    let manager = self.thread_manager.temporary_models_manager_for_config(
-                        &config,
-                        &codex_models_manager::manager::ModelCatalogSettings::default(),
-                    );
-                    (config, manager)
-                }
-            }
+                .map_err(|err| config_load_error(&err));
         };
-        // Gate the same provider used by the catalog, including when its model cache is warm.
-        // Resolving credentials may refresh them, but explicit host policy prevents browser login.
+        if let Some(active) = self.model_catalog.current_for_provider(provider_id).await {
+            return Ok(active);
+        }
+        let config = config_for_provider(&self.config_manager, Some(provider_id)).await?;
+        // A named catalog must not replace the default provider's disk cache.
+        let manager = self.thread_manager.temporary_models_manager_for_config(
+            &config,
+            &codex_models_manager::manager::ModelCatalogSettings::default(),
+        );
+        Ok((config, manager))
+    }
+
+    async fn provider_model_presets(
+        &self,
+        requested_provider: Option<&str>,
+        config: Arc<Config>,
+        models_manager: SharedModelsManager,
+    ) -> Result<Vec<ModelPreset>, JSONRPCErrorError> {
+        // Recheck current policy even on a warm catalog, before credential resolution.
+        self.config_manager
+            .check_thread_model_provider(&config)
+            .await
+            .map_err(|err| config_load_error(&err))?;
         if let Some(gateway) = codex_model_provider::create_model_provider(
             config.model_provider.clone(),
             Some(self.thread_manager.auth_manager()),
@@ -217,13 +351,13 @@ impl CatalogRequestProcessor {
             if let Err(error) = gateway.resolve_access_token().await {
                 let current = self
                     .config_manager
-                    .load_non_project_config_with_provider(params.model_provider.as_deref())
+                    .load_non_project_config_with_provider(requested_provider)
                     .await
                     .map_err(|err| config_load_error(&err))?;
                 // An explicit selection need not match the current default.
                 if current.model_providers.get(&config.model_provider_id)
                     != Some(&config.model_provider)
-                    || (params.model_provider.is_none()
+                    || (requested_provider.is_none()
                         && current.model_provider_id != config.model_provider_id)
                 {
                     return Err(invalid_request(
@@ -233,9 +367,10 @@ impl CatalogRequestProcessor {
                 return Err(invalid_request(error.to_string()));
             }
         }
-        self.list_models(params, config, models_manager)
+        self.model_catalog
+            .list_models_from_snapshot(config, models_manager, RefreshStrategy::OnlineIfUncached)
             .await
-            .map(|response| Some(response.into()))
+            .map_err(|err| config_load_error(&err))
     }
 
     pub(crate) async fn experimental_feature_list(
@@ -299,28 +434,16 @@ impl CatalogRequestProcessor {
             .map_err(|err| internal_error(format!("failed to reload config: {err}")))
     }
 
-    async fn list_models(
-        &self,
+    fn page_models(
         params: ModelListParams,
-        config: Arc<Config>,
-        models_manager: codex_models_manager::manager::SharedModelsManager,
+        models: Vec<Model>,
     ) -> Result<ModelListResponse, JSONRPCErrorError> {
         let ModelListParams {
             limit,
             cursor,
-            include_hidden,
+            include_hidden: _,
             model_provider: _,
         } = params;
-        let presets = self
-            .model_catalog
-            .list_models_from_snapshot(
-                config,
-                models_manager,
-                codex_models_manager::manager::RefreshStrategy::OnlineIfUncached,
-            )
-            .await
-            .map_err(|err| config_load_error(&err))?;
-        let models = supported_models(presets, include_hidden.unwrap_or(false));
         let total = models.len();
 
         if total == 0 {

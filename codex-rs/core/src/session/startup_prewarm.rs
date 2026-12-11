@@ -481,6 +481,10 @@ async fn schedule_startup_prewarm_inner(
         // Use the same history projection and tool metadata as a sampling request.
         let durations = Arc::clone(&snapshot.file_audio_durations);
         let mut history = snapshot
+            .with_portable_model_history(
+                &step_context.turn.config.model_provider_id,
+                &step_context.settings.model_info.slug,
+            )
             .for_prompt(
                 &step_context.settings.model_info.input_modalities,
                 session.services.image_store.as_ref(),

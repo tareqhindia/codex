@@ -251,3 +251,66 @@ impl From<crate::AuthError> for ApiError {
         Self::Transport(error.into())
     }
 }
+
+impl ApiError {
+    /// Keep unchanged retry errors for providers that do not use the standalone guard.
+    pub fn with_original_session_limit_message(self) -> Self {
+        if let Self::Retryable {
+            message,
+            retry_after,
+        } = self
+        {
+            let original = serde_json::from_str::<Value>(&message)
+                .ok()
+                .filter(|body| {
+                    body.pointer("/error/code").and_then(Value::as_str)
+                        == Some("session_turn_limit_exceeded")
+                })
+                .map(|body| {
+                    body.pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned()
+                });
+            Self::Retryable {
+                message: original.unwrap_or(message),
+                retry_after,
+            }
+        } else {
+            self
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_guard_keeps_unwrapped_stream_text_for_native_openai() {
+        let wrapped = ApiError::Retryable {
+            message: serde_json::json!({"error": {
+                "code": "session_turn_limit_exceeded", "message": "original message",
+            }})
+            .to_string(),
+            retry_after: RetryAfter::from_delay(std::time::Duration::from_secs(1)),
+        };
+        let ApiError::Retryable {
+            message,
+            retry_after,
+        } = wrapped.with_original_session_limit_message()
+        else {
+            panic!("expected a retryable error");
+        };
+        assert_eq!(message, "original message");
+        assert!(retry_after.is_some());
+
+        let ordinary = ApiError::Retryable {
+            message: "ordinary reconnect".into(),
+            retry_after: None,
+        };
+        assert!(
+            matches!(ordinary.with_original_session_limit_message(), ApiError::Retryable { message, retry_after: None } if message == "ordinary reconnect")
+        );
+    }
+}

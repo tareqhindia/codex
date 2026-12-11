@@ -412,6 +412,40 @@ impl ConfigManager {
         Ok(config)
     }
 
+    /// Resolve a new provider through the same managed policy as a retained session.
+    /// Preserve its session layers and working directory while refreshing global policy.
+    pub(crate) async fn load_retained_session_provider(
+        &self,
+        current: &Config,
+        provider_id: &str,
+        model: &str,
+    ) -> std::io::Result<Config> {
+        let session_layers = current
+            .config_layer_stack
+            .clone()
+            .with_session_model_selection(provider_id, model)?;
+        let config = self
+            .load_retained_session_config(&session_layers, current.cwd.as_path())
+            .await?;
+        if config.model_provider_id != provider_id {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                ModelProviderError::ModelProviderPolicyConflict {
+                    model_provider: provider_id.to_owned(),
+                    required_model_provider: config.model_provider_id,
+                },
+            ));
+        }
+        if config.model.as_deref() != Some(model) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "The requested model was not selected by the effective configuration.",
+            ));
+        }
+        self.check_thread_model_provider(&config).await?;
+        Ok(config)
+    }
+
     pub(crate) async fn load_managed_requirements(
         &self,
     ) -> std::io::Result<ConfigRequirementsToml> {

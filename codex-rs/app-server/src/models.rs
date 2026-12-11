@@ -13,7 +13,7 @@ pub fn supported_models(models: Vec<ModelPreset>, include_hidden: bool) -> Vec<M
         .collect()
 }
 
-fn model_from_preset(preset: ModelPreset) -> Model {
+pub(crate) fn model_from_preset(preset: ModelPreset) -> Model {
     Model {
         id: preset.id.to_string(),
         model: preset.model.to_string(),
@@ -54,6 +54,30 @@ fn model_from_preset(preset: ModelPreset) -> Model {
         available_access_programs: preset.available_access_programs.map(Into::into),
         is_default: preset.is_default,
     }
+}
+
+/// Convert a provider-owned catalog entry into the selector understood by the
+/// Desktop model picker. The qualified selector is removed before it reaches
+/// the upstream Responses request.
+pub(crate) fn provider_model_from_preset(provider_id: &str, preset: ModelPreset) -> Model {
+    let mut model = model_from_preset(preset);
+    let native_model = model.model.clone();
+    let qualified = provider_model_selector(provider_id, &native_model);
+    if let Some(upgrade) = model.upgrade.as_mut() {
+        *upgrade = provider_model_selector(provider_id, upgrade);
+    }
+    if let Some(upgrade_info) = model.upgrade_info.as_mut() {
+        upgrade_info.model = provider_model_selector(provider_id, &upgrade_info.model);
+    }
+    model.id = qualified.clone();
+    model.model = qualified;
+    model.display_name = format!("{} / {native_model}", model.display_name);
+    model.is_default = false;
+    model
+}
+
+pub(crate) fn provider_model_selector(provider_id: &str, model_id: &str) -> String {
+    crate::request_processors::provider_selection::encode(provider_id, model_id)
 }
 
 fn reasoning_efforts_from_preset(

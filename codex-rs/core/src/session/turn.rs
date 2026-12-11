@@ -262,6 +262,7 @@ pub(crate) async fn run_turn(
     }
     // Record results from hooks that finished after the previous turn before this turn's user prompt.
     drain_async_hook_results(&sess, &turn_context, /*before_user_prompt*/ true).await;
+    super::turn_guard::initialize(&sess, &turn_context).await;
 
     let mut client_session =
         prewarmed_client_session.unwrap_or_else(|| sess.services.model_client.new_session());
@@ -658,6 +659,19 @@ pub(crate) async fn run_turn(
             sess.record_reasoning_effort_override(step_context.as_ref())
                 .await;
 
+            if super::turn_guard::compact_if_needed(
+                &sess,
+                &step_context,
+                super::turn_guard::GuardTrigger::Prevention,
+            )
+            .await?
+            {
+                client_session = sess.services.model_client.new_session();
+                if run_pending_session_start_hooks(&sess, &turn_context, &cancellation_token).await
+                {
+                    return Ok(None);
+                }
+            }
             // Construct the input that we will send to the model.
             let sampling_request_input = SamplingInput::capture(&sess, &turn_context)
                 .instrument(trace_span!("run_turn.prepare_sampling_request_input"))
@@ -1988,7 +2002,8 @@ async fn run_auto_compact(
         return Ok(true);
     }
 
-    match turn_context.provider.capabilities().remote_compaction {
+    let recovery_step = Arc::clone(&replacement_step_context);
+    let result = match turn_context.provider.capabilities().remote_compaction {
         RemoteCompactionSupport::V2 => {
             let has_candidate = candidate.is_some();
             if !has_candidate {
@@ -2026,15 +2041,15 @@ async fn run_auto_compact(
                 candidate,
                 fallback,
             )
-            .await?;
-            if has_candidate && installed {
+            .await;
+            if has_candidate && installed.as_ref().is_ok_and(|installed| *installed) {
                 emit_compact_metric(
                     &sess.services.session_telemetry,
                     "remote_v2",
                     /*manual*/ false,
                 );
             }
-            Ok(installed)
+            installed
         }
         RemoteCompactionSupport::Unsupported => {
             emit_compact_metric(
@@ -2052,7 +2067,20 @@ async fn run_auto_compact(
             )
             .await
         }
+    };
+    if let Err(error) = &result
+        && super::turn_guard::should_recover(sess, &recovery_step.turn, error)
+        && super::turn_guard::compact_if_needed(
+            sess,
+            &recovery_step,
+            super::turn_guard::GuardTrigger::Recovery,
+        )
+        .await?
+    {
+        *client_session = sess.services.model_client.new_session();
+        return Ok(true);
     }
+    result
 }
 
 pub(super) fn collect_explicit_app_ids_from_skill_items(
@@ -2191,7 +2219,7 @@ async fn run_sampling_request(
     } else {
         None
     };
-    let base_instructions = sess.get_prompt_base_instructions().await;
+    let mut base_instructions = sess.get_prompt_base_instructions().await;
 
     let mut tool_runtime = ToolCallRuntime::new(
         Arc::clone(&sess),
@@ -2203,7 +2231,7 @@ async fn run_sampling_request(
         Arc::clone(&step_context),
         turn_diff_tracker,
     );
-    let incremental_tools = sess
+    let mut incremental_tools = sess
         .current_window_uses_incremental_tools(&step_context)
         .await;
     record_registration_metrics(
@@ -2217,6 +2245,7 @@ async fn run_sampling_request(
     let mut notify_messages = Vec::new();
     let mut executed_tool_calls_by_output = HashMap::new();
     let mut sampling_request = SamplingRequest::new(SamplingKind::Sampling);
+    let mut turn_limit_recovery_attempted = false;
     loop {
         // Running code-mode cells can request review while this response is in flight.
         // Keep the latest received ID until response.created replaces it.
@@ -2232,6 +2261,10 @@ async fn run_sampling_request(
             let prompt = input
                 .history
                 .clone()
+                .with_portable_model_history(
+                    &turn_context.config.model_provider_id,
+                    &step_context.settings.model_info.slug,
+                )
                 .for_prompt_annotated(modalities, sess.services.image_store.as_ref())
                 .await;
             if !crate::compact_audio::applies(&turn_context, modalities)
@@ -2335,6 +2368,7 @@ async fn run_sampling_request(
         drop(history);
         let mut draining_for_mailbox = false;
         let tool_cancellation = cancellation_token.child_token();
+        super::turn_guard::record_request(&sess, &turn_context).await;
         let result = try_run_sampling_request(
             &mut sampling_request,
             tool_runtime.clone(),
@@ -2384,6 +2418,34 @@ async fn run_sampling_request(
             return Err(err);
         }
         let can_retry = !preempt.is_cancelled() && !draining_for_mailbox;
+        if super::turn_guard::should_recover(&sess, &turn_context, &err) {
+            if !turn_limit_recovery_attempted && can_retry && !cancellation_token.is_cancelled() {
+                turn_limit_recovery_attempted = true;
+                if super::turn_guard::compact_if_needed(
+                    &sess,
+                    &step_context,
+                    super::turn_guard::GuardTrigger::Recovery,
+                )
+                .await?
+                {
+                    // Use the retained history for a fresh send. The active user input and
+                    // completed tool effects are already recorded and are never re-enqueued.
+                    *client_session = sess.services.model_client.new_session();
+                    retry_state = ResponsesStreamRetryState::default();
+                    base_instructions = sess.get_prompt_base_instructions().await;
+                    incremental_tools = sess
+                        .current_window_uses_incremental_tools(&step_context)
+                        .await;
+                    if run_pending_session_start_hooks(&sess, &turn_context, &cancellation_token)
+                        .await
+                    {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+            }
+            return Err(err);
+        }
         if audio_recovery
             .handle_rejection(
                 err.details(),

@@ -44,6 +44,9 @@ mod model_info_overrides_tests;
 #[path = "catalog_origin_tests.rs"]
 mod catalog_origin_tests;
 
+#[path = "provider_catalog_tests.rs"]
+mod provider_catalog_tests;
+
 const DEFAULT_HTTP_CLIENT_FACTORY: HttpClientFactory =
     HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault);
 
@@ -101,6 +104,7 @@ fn assert_models_contain(actual: &[ModelInfo], expected: &[ModelInfo]) {
 struct TestModelsEndpoint {
     has_command_auth: bool,
     supports_gateway_catalog: bool,
+    supports_responses_model_catalog: bool,
     uses_codex_backend: bool,
     responses: Mutex<VecDeque<CoreResult<Vec<ModelInfo>>>>,
     etag: Option<String>,
@@ -290,6 +294,10 @@ impl ModelsEndpointClient for TestModelsEndpoint {
 
     fn supports_gateway_catalog(&self) -> bool {
         self.supports_gateway_catalog
+    }
+
+    fn supports_responses_model_catalog(&self) -> bool {
+        self.supports_responses_model_catalog
     }
 
     fn identity(&self) -> Option<String> {

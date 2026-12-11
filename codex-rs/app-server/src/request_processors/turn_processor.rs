@@ -176,6 +176,10 @@ impl TurnRequestProcessor {
         }
     }
 
+    pub(crate) fn validate_turn_start_input(params: &TurnStartParams) -> Result<(), JSONRPCErrorError> {
+        validate_user_input_image_urls(&params.input)
+    }
+
     pub(crate) async fn turn_start(
         &self,
         request_id: ConnectionRequestId,
@@ -183,7 +187,7 @@ impl TurnRequestProcessor {
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        validate_user_input_image_urls(&params.input)?;
+        Self::validate_turn_start_input(&params)?;
         self.turn_start_inner(
             request_id,
             params,

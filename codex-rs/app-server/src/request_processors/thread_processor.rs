@@ -142,6 +142,7 @@ struct ResumeConfigState {
 
 #[derive(Default)]
 struct ResumeRetryState<'a> {
+    qualified_provider: Option<String>,
     prepared_config: Option<PreparedResumeConfig>,
     force_exclusive: bool,
     held_permit: Option<ResumePermit<'a>>,
@@ -165,6 +166,43 @@ struct ThreadRevertRuntimeSnapshot {
     config: Config,
     settings: CodexThreadSettingsOverrides,
     client_mcp_extensions: ClientMcpExtensions,
+}
+
+struct RegisteredThreadRuntime {
+    id: ThreadId,
+    thread: Arc<CodexThread>,
+}
+
+struct ReloadedThreadRuntime {
+    thread: Arc<CodexThread>,
+    response_history: InitialHistory,
+    resume_source_thread: StoredThread,
+    rollout_path: PathBuf,
+}
+
+struct ProviderSelectionOwner {
+    changes: watch::Receiver<codex_login::AuthChangeState>,
+    generation: u64,
+}
+
+impl ProviderSelectionOwner {
+    fn capture(auth: &AuthManager) -> Self {
+        let changes = auth.auth_change_state_receiver();
+        let generation = changes.borrow().owner_generation;
+        Self {
+            changes,
+            generation,
+        }
+    }
+
+    fn check(&self) -> Result<(), JSONRPCErrorError> {
+        if self.changes.borrow().owner_generation != self.generation {
+            return Err(invalid_request(
+                "Account changed during provider selection; retry",
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn native_runtime_workspace_roots(
@@ -599,6 +637,277 @@ enum RunningThreadResumeResult {
 }
 
 impl ThreadRequestProcessor {
+    /// Change the idle runtime's transport while keeping the stored thread and its listeners.
+    /// The caller holds the exclusive thread list permit until its next operation is submitted.
+    pub(crate) async fn select_provider_model(
+        &self,
+        request_id: &ConnectionRequestId,
+        thread_id: &str,
+        provider_id: &str,
+        model: &str,
+        client_name: Option<String>,
+        client_version: Option<String>,
+    ) -> Result<(), JSONRPCErrorError> {
+        let owner = ProviderSelectionOwner::capture(&self.auth_manager);
+        let (thread_id, thread) = self.load_thread(thread_id).await?;
+        ensure_direct_input_allowed(thread.as_ref()).await?;
+        let current = thread.config().await;
+        owner.check()?;
+        if current.model_provider_id == provider_id && current.model.as_deref() == Some(model) {
+            self.config_manager
+                .check_thread_model_provider(&current)
+                .await
+                .map_err(|err| config_load_error(&err))?;
+            return owner.check();
+        }
+        if thread.has_active_turn().await {
+            return Err(invalid_request(
+                "wait for the active turn before switching providers",
+            ));
+        }
+
+        let mut config = self
+            .config_manager
+            .load_retained_session_provider(&current, provider_id, model)
+            .await
+            .map_err(|err| config_load_error(&err))?;
+        owner.check()?;
+        if current.ephemeral {
+            return Err(invalid_request(
+                "ephemeral threads do not support provider replacement",
+            ));
+        }
+        // An empty persistent thread may not have a rollout until its first turn.
+        self.thread_store
+            .persist_thread(thread_id, PersistContext::Standard)
+            .await
+            .map_err(|err| thread_store_mutation_error("provider selection", err))?;
+        self.read_stored_thread_for_resume(
+            &thread_id.to_string(),
+            /*path*/ None,
+            /*include_history*/ false,
+        )
+        .await?;
+
+        // Retain startup lifetimes for both routes before retiring the current runtime.
+        let ema_cancellation = current.config_layer_stack.mcp_ema_cancellation();
+        config.config_layer_stack = config
+            .config_layer_stack
+            .with_mcp_ema_cancellation(ema_cancellation.for_startup());
+        let rollback_lifetime = ema_cancellation.for_startup();
+        let client_mcp_extensions = thread.client_mcp_extensions();
+        if matches!(
+            self.ensure_conversation_listener(
+                thread_id,
+                request_id.connection_id,
+                /*raw_events_enabled*/ false,
+            )
+            .await?,
+            EnsureConversationListenerResult::ConnectionClosed
+        ) {
+            return Err(internal_error(
+                "connection closed before provider selection",
+            ));
+        }
+        owner.check()?;
+        if thread.has_active_turn().await {
+            return Err(invalid_request(
+                "wait for the active turn before switching providers",
+            ));
+        }
+        self.retire_provider_runtime(thread_id, &thread).await?;
+
+        // Shutdown drains accepted settings changes before they are captured.
+        let previous_model = thread.config_snapshot().await.model;
+        let previous_settings = thread.restorable_thread_settings().await;
+        let mut settings = previous_settings.clone();
+        settings.model = Some(model.to_owned());
+        if let Some(mode) = settings.collaboration_mode.as_mut() {
+            mode.settings.model = model.to_owned();
+        }
+        let replacement = ThreadRevertRuntimeSnapshot {
+            config,
+            settings,
+            client_mcp_extensions: client_mcp_extensions.clone(),
+        };
+        let client_info = (client_name, client_version);
+        let mut registered = None;
+        let Err(error) = self
+            .start_provider_runtime(
+                request_id,
+                thread_id,
+                replacement,
+                client_info.clone(),
+                &owner,
+                &mut registered,
+            )
+            .await
+        else {
+            return Ok(());
+        };
+        if let Some(RegisteredThreadRuntime { id, thread }) = registered.take() {
+            self.retire_provider_runtime(id, &thread)
+                .await
+                .map_err(|cleanup| {
+                    internal_error(format!(
+                        "provider replacement failed: {}; runtime cleanup failed: {}",
+                        error.message, cleanup.message
+                    ))
+                })?;
+        }
+
+        // Rebuild the original route against current requirements, using the same
+        // owner and provider definition. If policy changed, leave history for a
+        // future authorized resume.
+        if owner.check().is_err()
+            || self.thread_manager.get_thread(thread_id).await.is_ok()
+            || self
+                .config_manager
+                .check_thread_model_provider(&current)
+                .await
+                .is_err()
+        {
+            return Err(error);
+        }
+        let Ok(mut rollback_config) = self
+            .config_manager
+            .load_retained_session_provider(&current, &current.model_provider_id, &previous_model)
+            .await
+        else {
+            return Err(error);
+        };
+        if rollback_config.model_provider != current.model_provider {
+            return Err(error);
+        }
+        rollback_config.config_layer_stack = rollback_config
+            .config_layer_stack
+            .with_mcp_ema_cancellation(rollback_lifetime);
+        let rollback = ThreadRevertRuntimeSnapshot {
+            config: rollback_config,
+            settings: previous_settings,
+            client_mcp_extensions,
+        };
+        if let Err(restore_error) = self
+            .start_provider_runtime(
+                request_id,
+                thread_id,
+                rollback,
+                client_info,
+                &owner,
+                &mut registered,
+            )
+            .await
+        {
+            let mut message = format!(
+                "provider replacement failed: {}; previous runtime restore failed: {}",
+                error.message, restore_error.message
+            );
+            if let Some(RegisteredThreadRuntime { id, thread }) = registered
+                && let Err(cleanup) = self.retire_provider_runtime(id, &thread).await
+            {
+                message.push_str(&format!("; runtime cleanup failed: {}", cleanup.message));
+            }
+            return Err(internal_error(message));
+        }
+        Err(error)
+    }
+
+    async fn start_provider_runtime(
+        &self,
+        request_id: &ConnectionRequestId,
+        thread_id: ThreadId,
+        snapshot: ThreadRevertRuntimeSnapshot,
+        client_info: (Option<String>, Option<String>),
+        owner: &ProviderSelectionOwner,
+        registered: &mut Option<RegisteredThreadRuntime>,
+    ) -> Result<(), JSONRPCErrorError> {
+        owner.check()?;
+        self.config_manager
+            .check_thread_model_provider(&snapshot.config)
+            .await
+            .map_err(|err| config_load_error(&err))?;
+        owner.check()?;
+        let reloaded = self
+            .reload_thread_runtime(
+                request_id,
+                thread_id,
+                snapshot,
+                client_info.0,
+                client_info.1,
+                Some(registered),
+            )
+            .await?;
+        owner.check()?;
+        let thread_state = self.thread_state_manager.thread_state(thread_id).await;
+        self.ensure_listener_task_running(thread_id, Arc::clone(&reloaded.thread), thread_state)
+            .await?;
+        self.config_manager
+            .check_thread_model_provider(reloaded.thread.config().await.as_ref())
+            .await
+            .map_err(|err| config_load_error(&err))?;
+        owner.check()?;
+        self.thread_watch_manager.upsert_thread(&thread_id.to_string()).await;
+        self.send_reloaded_thread_settings(thread_id, &reloaded.thread)
+            .await;
+        owner.check()
+    }
+
+    async fn retire_provider_runtime(
+        &self,
+        thread_id: ThreadId,
+        thread: &Arc<CodexThread>,
+    ) -> Result<(), JSONRPCErrorError> {
+        let thread_state = self.thread_state_manager.thread_state(thread_id).await;
+        let drain = {
+            let state = thread_state.lock().await;
+            state
+                .listener_matches(thread)
+                .then(|| state.shutdown_drain.clone())
+                .flatten()
+        };
+        let shutdown = wait_for_thread_shutdown(thread).await;
+        let drain_result = if matches!(shutdown, ThreadShutdownResult::Complete)
+            && let Some(mut drain) = drain
+        {
+            match tokio::time::timeout(Duration::from_secs(10), drain.wait_for(|drained| *drained))
+                .await
+            {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(_)) => Err(internal_error(format!(
+                    "thread {thread_id} listener stopped before provider shutdown drained"
+                ))),
+                Err(_) => Err(internal_error(format!(
+                    "thread {thread_id} listener did not drain after provider shutdown"
+                ))),
+            }
+        } else {
+            Ok(())
+        };
+        // Partial startups may already be registered, including when listener setup failed.
+        // Remove only this Core runtime. Never remove a different instance under the same ID.
+        let removed = self
+            .thread_manager
+            .remove_thread_if_matches(&thread_id, thread)
+            .await;
+        if removed.is_some() {
+            self.outgoing
+                .cancel_requests_for_thread(thread_id, /*error*/ None)
+                .await;
+        }
+        if !matches!(shutdown, ThreadShutdownResult::Complete) {
+            return Err(internal_error(format!(
+                "provider selection failed to shut down thread {thread_id}"
+            )));
+        }
+        drain_result?;
+        if removed.is_none() {
+            return Err(internal_error(format!(
+                "thread {thread_id} was removed during provider selection"
+            )));
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         auth_manager: Arc<AuthManager>,
@@ -678,12 +987,17 @@ impl ThreadRequestProcessor {
     pub(crate) async fn thread_resume(
         &self,
         target: ThreadResumeTarget,
-        params: ThreadResumeParams,
+        mut params: ThreadResumeParams,
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
         client_mcp_extensions: ClientMcpExtensions,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        let mut retry = ResumeRetryState::default();
+        let qualified_provider =
+            provider_selection::normalize_thread_model(&mut params.model, &mut params.model_provider)?;
+        let mut retry = ResumeRetryState {
+            qualified_provider,
+            ..Default::default()
+        };
         // Keep the resume future off the request handler's stack.
         while Box::pin(self.thread_resume_inner(
             &target,
@@ -1195,7 +1509,7 @@ impl ThreadRequestProcessor {
         Ok((thread_id, thread))
     }
 
-    pub(super) async fn acquire_thread_list_state_permit(
+    pub(crate) async fn acquire_thread_list_state_permit(
         &self,
     ) -> Result<SemaphorePermit<'_>, JSONRPCErrorError> {
         self.thread_list_state_permit.acquire_exclusive().await
@@ -1348,8 +1662,8 @@ impl ThreadRequestProcessor {
     ) -> Result<(), JSONRPCErrorError> {
         let ThreadStartParams {
             use_search_mcp,
-            model,
-            model_provider,
+            mut model,
+            mut model_provider,
             allow_provider_model_fallback,
             service_tier,
             cwd,
@@ -1377,6 +1691,8 @@ impl ThreadRequestProcessor {
             daybreak_program_propagation_enrolled,
             environments,
         } = params;
+        let qualified_provider =
+            provider_selection::normalize_thread_model(&mut model, &mut model_provider)?;
         if matches!(
             history_mode,
             Some(codex_app_server_protocol::ThreadHistoryMode::Paginated)
@@ -1448,6 +1764,7 @@ impl ThreadRequestProcessor {
                 client_mcp_extensions,
                 config,
                 typesafe_overrides,
+                qualified_provider,
                 dynamic_tools,
                 selected_capability_roots.unwrap_or_default(),
                 history_mode.map(Into::into),
@@ -1531,6 +1848,7 @@ impl ThreadRequestProcessor {
         client_mcp_extensions: ClientMcpExtensions,
         config_overrides: Option<HashMap<String, serde_json::Value>>,
         typesafe_overrides: ConfigOverrides,
+        qualified_provider: Option<String>,
         dynamic_tools: Option<Vec<DynamicToolSpec>>,
         selected_capability_roots: Vec<SelectedCapabilityRoot>,
         history_mode: Option<ThreadHistoryMode>,
@@ -1552,6 +1870,7 @@ impl ThreadRequestProcessor {
             .load_with_overrides(config_overrides.clone(), typesafe_overrides.clone())
             .await
             .map_err(|err| config_load_error(&err))?;
+        provider_selection::check_qualified_provider(qualified_provider.as_deref(), &config)?;
         if config.ephemeral && daybreak_enabled.is_some() {
             return Err(invalid_request(
                 "daybreakEnabled is not supported for ephemeral threads",
@@ -1622,6 +1941,7 @@ impl ThreadRequestProcessor {
                 )
                 .await
                 .map_err(|err| config_load_error(&err))?;
+            provider_selection::check_qualified_provider(qualified_provider.as_deref(), &config)?;
         }
 
         // Thread config can include project-local warnings absent at initialization.
@@ -2553,6 +2873,75 @@ impl ThreadRequestProcessor {
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
     ) -> Result<ThreadRevertResponse, JSONRPCErrorError> {
+        let ReloadedThreadRuntime {
+            thread: codex_thread,
+            response_history,
+            resume_source_thread,
+            rollout_path,
+        } = self
+            .reload_thread_runtime(
+                request_id,
+                thread_id,
+                runtime_snapshot,
+                app_server_client_name,
+                app_server_client_version,
+                /*registered*/ None,
+            )
+            .await?;
+        // Revert can drop a session-only override. Refresh subscribers before they
+        // see thread/reverted and send their cached settings back on the next turn.
+        self.send_reloaded_thread_settings(thread_id, &codex_thread)
+            .await;
+        // Revert keeps the existing thread state and subscriptions across the internal reload.
+        // Start the replacement listener from that state instead of depending on the requesting
+        // connection still being open.
+        let thread_state = self.thread_state_manager.thread_state(thread_id).await;
+        self.ensure_listener_task_running(thread_id, Arc::clone(&codex_thread), thread_state)
+            .await?;
+        let mut thread = self
+            .load_thread_from_resume_source_or_send_internal(
+                thread_id,
+                codex_thread.as_ref(),
+                &response_history,
+                rollout_path.as_path(),
+                Some(resume_source_thread),
+                /*include_turns*/ false,
+            )
+            .await
+            .map_err(internal_error)?;
+        self.thread_watch_manager.upsert_thread(&thread.id).await;
+        let thread_status = self
+            .thread_watch_manager
+            .loaded_status_for_thread(&thread.id)
+            .await;
+        set_thread_status_and_interrupt_stale_turns(
+            &mut thread,
+            thread_status,
+            /*has_live_in_progress_turn*/ false,
+        );
+        let (turns_backwards_cursor, items_backwards_cursor) =
+            if codex_thread.config_snapshot().await.history_mode == ThreadHistoryMode::Paginated {
+                Self::paginated_resume_backwards_cursors(self.thread_store.as_ref(), thread_id)
+                    .await?
+            } else {
+                (None, None)
+            };
+        Ok(ThreadRevertResponse {
+            thread,
+            turns_backwards_cursor,
+            items_backwards_cursor,
+        })
+    }
+
+    async fn reload_thread_runtime(
+        &self,
+        request_id: &ConnectionRequestId,
+        thread_id: ThreadId,
+        runtime_snapshot: ThreadRevertRuntimeSnapshot,
+        app_server_client_name: Option<String>,
+        app_server_client_version: Option<String>,
+        registered: Option<&mut Option<RegisteredThreadRuntime>>,
+    ) -> Result<ReloadedThreadRuntime, JSONRPCErrorError> {
         let ThreadRevertRuntimeSnapshot {
             mut config,
             mut settings,
@@ -2600,10 +2989,16 @@ impl ThreadRequestProcessor {
                 client_mcp_extensions,
             )
             .await
-            .map_err(|err| internal_error(format!("error reloading thread after revert: {err}")))?;
+            .map_err(|err| internal_error(format!("error reloading thread: {err}")))?;
+        if let Some(registered) = registered {
+            *registered = Some(RegisteredThreadRuntime {
+                id: resumed_thread_id,
+                thread: Arc::clone(&codex_thread),
+            });
+        }
         if resumed_thread_id != thread_id {
             return Err(internal_error(format!(
-                "thread {thread_id} reloaded as {resumed_thread_id} after revert"
+                "thread {thread_id} reloaded as {resumed_thread_id}"
             )));
         }
         codex_thread
@@ -2611,7 +3006,7 @@ impl ThreadRequestProcessor {
             .await
             .map_err(|err| {
                 internal_error(format!(
-                    "failed to restore thread settings after revert: {err}"
+                    "failed to restore thread settings after reload: {err}"
                 ))
             })?;
         // Replace the resume-time checkpoint written from the original config.
@@ -2620,7 +3015,7 @@ impl ThreadRequestProcessor {
             .await
             .map_err(|err| {
                 internal_error(format!(
-                    "failed to persist restored thread settings after revert: {err}"
+                    "failed to persist restored thread settings after reload: {err}"
                 ))
             })?;
         Self::set_app_server_client_info(
@@ -2635,11 +3030,16 @@ impl ThreadRequestProcessor {
                 "rollout path missing after reloading thread {thread_id}"
             ))
         })?;
-        // Revert can drop a session-only override. Refresh subscribers before they
-        // see thread/reverted and send their cached settings back on the next turn.
-        if let Some(notification) =
-            thread_settings_updated_notification(thread_id, &codex_thread).await
-        {
+        Ok(ReloadedThreadRuntime {
+            thread: codex_thread,
+            response_history,
+            resume_source_thread,
+            rollout_path,
+        })
+    }
+
+    async fn send_reloaded_thread_settings(&self, thread_id: ThreadId, thread: &CodexThread) {
+        if let Some(notification) = thread_settings_updated_notification(thread_id, thread).await {
             let subscribers = self
                 .thread_state_manager
                 .subscribed_connection_ids(thread_id)
@@ -2652,40 +3052,6 @@ impl ThreadRequestProcessor {
             .send_server_notification(ServerNotification::ThreadSettingsUpdated(notification))
             .await;
         }
-        // Revert keeps the existing thread state and subscriptions across the internal reload.
-        // Start the replacement listener from that state instead of depending on the requesting
-        // connection still being open.
-        let thread_state = self.thread_state_manager.thread_state(thread_id).await;
-        self.ensure_listener_task_running(thread_id, Arc::clone(&codex_thread), thread_state)
-            .await?;
-        let mut thread = self
-            .load_thread_from_resume_source_or_send_internal(
-                thread_id,
-                codex_thread.as_ref(),
-                &response_history,
-                rollout_path.as_path(),
-                Some(resume_source_thread),
-                /*include_turns*/ false,
-            )
-            .await
-            .map_err(internal_error)?;
-        self.thread_watch_manager.upsert_thread(&thread.id).await;
-        let thread_status = self
-            .thread_watch_manager
-            .loaded_status_for_thread(&thread.id)
-            .await;
-        set_thread_status_and_interrupt_stale_turns(
-            &mut thread,
-            thread_status,
-            /*has_live_in_progress_turn*/ false,
-        );
-        let (turns_backwards_cursor, items_backwards_cursor) =
-            Self::paginated_resume_backwards_cursors(self.thread_store.as_ref(), thread_id).await?;
-        Ok(ThreadRevertResponse {
-            thread,
-            turns_backwards_cursor,
-            items_backwards_cursor,
-        })
     }
 
     async fn thread_compact_start_inner(
@@ -2694,7 +3060,7 @@ impl ThreadRequestProcessor {
         params: ThreadCompactStartParams,
     ) -> Result<ThreadCompactStartResponse, JSONRPCErrorError> {
         let ThreadCompactStartParams { thread_id } = params;
-
+        let _runtime_permit = self.acquire_thread_list_state_permit().await?;
         let (_, thread) = self.load_thread(&thread_id).await?;
         ensure_direct_input_allowed(thread.as_ref()).await?;
         self.config_manager
@@ -4165,9 +4531,9 @@ impl ThreadRequestProcessor {
                     request_id,
                     params,
                     &mut permit,
-                    app_server_client_name.clone(),
-                    app_server_client_version.clone(),
+                    (app_server_client_name.clone(), app_server_client_version.clone()),
                     /*cold_resume_history*/ None,
+                    retry.qualified_provider.as_deref(),
                 )
                 .await?
             {
@@ -4363,9 +4729,9 @@ impl ThreadRequestProcessor {
                     request_id,
                     &attach_params,
                     &mut permit,
-                    app_server_client_name,
-                    app_server_client_version,
+                    (app_server_client_name, app_server_client_version),
                     cold_resume_history,
+                    retry.qualified_provider.as_deref(),
                 )
                 .await?
             {
@@ -4558,6 +4924,7 @@ impl ThreadRequestProcessor {
                 return Ok(ControlFlow::Continue(()));
             }
         };
+        provider_selection::check_qualified_provider(retry.qualified_provider.as_deref(), &config)?;
         if clear_reasoning_effort {
             config.model_reasoning_effort = None;
         }
@@ -4882,10 +5249,11 @@ impl ThreadRequestProcessor {
         request_id: &ConnectionRequestId,
         params: &ThreadResumeParams,
         permit: &mut ResumePermit<'_>,
-        app_server_client_name: Option<String>,
-        app_server_client_version: Option<String>,
+        client_info: (Option<String>, Option<String>),
         cold_resume_history: Option<&[RolloutItem]>,
+        qualified_provider: Option<&str>,
     ) -> Result<RunningThreadResumeResult, JSONRPCErrorError> {
+        let (app_server_client_name, app_server_client_version) = client_info;
         let running_thread = if params.history.is_some() {
             if let Ok(existing_thread_id) = ThreadId::from_string(&params.thread_id)
                 && self
@@ -4936,6 +5304,10 @@ impl ThreadRequestProcessor {
                 &self.auth_manager,
                 &source_thread,
             )?;
+            if qualified_provider.is_some() {
+                let current = existing_thread.config().await;
+                provider_selection::check_qualified_provider(qualified_provider, &current)?;
+            }
             let paginated_resume =
                 matches!(source_thread.history_mode, ThreadHistoryMode::Paginated);
             let existing_thread_rollout_path = existing_thread.rollout_path();
