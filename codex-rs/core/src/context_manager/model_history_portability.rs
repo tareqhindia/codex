@@ -23,15 +23,33 @@ pub(crate) fn annotate_opaque_item(
 
 fn has_opaque_payload(item: &ResponseItem) -> bool {
     match item {
-        ResponseItem::Message { encrypted_content, .. }
-        | ResponseItem::Reasoning { encrypted_content, .. }
-        | ResponseItem::LocalShellCall { encrypted_content, .. }
-        | ResponseItem::FunctionCall { encrypted_content, .. }
-        | ResponseItem::ToolSearchCall { encrypted_content, .. }
-        | ResponseItem::CustomToolCall { encrypted_content, .. }
-        | ResponseItem::WebSearchCall { encrypted_content, .. }
-        | ResponseItem::ImageGenerationCall { encrypted_content, .. }
-        | ResponseItem::ContextCompaction { encrypted_content, .. } => encrypted_content.is_some(),
+        ResponseItem::Message {
+            encrypted_content, ..
+        }
+        | ResponseItem::Reasoning {
+            encrypted_content, ..
+        }
+        | ResponseItem::LocalShellCall {
+            encrypted_content, ..
+        }
+        | ResponseItem::FunctionCall {
+            encrypted_content, ..
+        }
+        | ResponseItem::ToolSearchCall {
+            encrypted_content, ..
+        }
+        | ResponseItem::CustomToolCall {
+            encrypted_content, ..
+        }
+        | ResponseItem::WebSearchCall {
+            encrypted_content, ..
+        }
+        | ResponseItem::ImageGenerationCall {
+            encrypted_content, ..
+        }
+        | ResponseItem::ContextCompaction {
+            encrypted_content, ..
+        } => encrypted_content.is_some(),
         ResponseItem::Compaction { .. } => true,
         _ => false,
     }
@@ -52,14 +70,15 @@ pub(super) fn project_opaque_items(
             .as_ref()
             .and_then(|metadata| metadata.opaque_model_origin.as_ref())
             .or(legacy_origin);
-        if origin.is_some_and(|origin| origin.model_provider == model_provider && origin.model == model)
+        if origin
+            .is_some_and(|origin| origin.model_provider == model_provider && origin.model == model)
         {
             return true;
         }
         let keep_visible_item = match &envelope.item {
-            ResponseItem::Reasoning { summary, content, .. } => {
-                !summary.is_empty() || content.as_ref().is_some_and(|content| !content.is_empty())
-            }
+            ResponseItem::Reasoning {
+                summary, content, ..
+            } => !summary.is_empty() || content.as_ref().is_some_and(|content| !content.is_empty()),
             ResponseItem::Message { content, .. } => !content.is_empty(),
             ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. } => false,
             // Preserve the identifiers, schema and ordering of tool calls and their outputs.
@@ -97,7 +116,10 @@ pub(crate) fn legacy_model_history_origin(rollout: &[RolloutItem]) -> Option<Mod
                 record_unambiguous(&mut provider, meta.model_provider.as_deref()?)?;
                 has_versioned_session_meta = true;
             }
-            RolloutItem::EventMsg { event: EventMsg::ThreadSettingsApplied(event), .. } => {
+            RolloutItem::EventMsg {
+                event: EventMsg::ThreadSettingsApplied(event),
+                ..
+            } => {
                 let settings = &event.thread_settings;
                 record_unambiguous(&mut provider, &settings.model_provider_id)?;
                 record_unambiguous(&mut model, &settings.model)?;
@@ -157,14 +179,24 @@ mod tests {
             json!({"type":"reasoning", "summary":[], "encrypted_content":"current"}),
             Some(("beta", "shared-model")),
         );
-        let retained = vec![unknown, checkpoint, reasoning.clone(), call.clone(), output.clone(), current.clone()];
+        let retained = vec![
+            unknown,
+            checkpoint,
+            reasoning.clone(),
+            call.clone(),
+            output.clone(),
+            current.clone(),
+        ];
         let mut expected_reasoning = reasoning;
         expected_reasoning.item.clear_encrypted_content();
         let mut expected_call = call;
         expected_call.item.clear_encrypted_content();
         let mut request = retained.clone();
         project_opaque_items(&mut request, None, "beta", "shared-model");
-        assert_eq!(request, vec![expected_reasoning, expected_call, output, current]);
+        assert_eq!(
+            request,
+            vec![expected_reasoning, expected_call, output, current]
+        );
         assert_eq!(retained.len(), 6);
         assert!(has_opaque_payload(&retained[3].item));
     }

@@ -211,7 +211,10 @@ impl CatalogRequestProcessor {
         params: ModelListParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         let requested_provider = params.model_provider.as_deref();
-        let auth_changes = self.thread_manager.auth_manager().auth_change_state_receiver();
+        let auth_changes = self
+            .thread_manager
+            .auth_manager()
+            .auth_change_state_receiver();
         let owner_generation = auth_changes.borrow().owner_generation;
         let (config, models_manager) = self.model_catalog_for_provider(requested_provider).await?;
         let primary_provider = config.model_provider_id.clone();
@@ -230,7 +233,9 @@ impl CatalogRequestProcessor {
                 .await
                 .map_err(|err| config_load_error(&err))?;
             if auth_changes.borrow().owner_generation != owner_generation {
-                return Err(invalid_request("Account changed while loading model catalogs; retry"));
+                return Err(invalid_request(
+                    "Account changed while loading model catalogs; retry",
+                ));
             }
             let models = supported_models(presets, include_hidden);
             return Self::page_models(params, models).map(|response| Some(response.into()));
@@ -250,7 +255,9 @@ impl CatalogRequestProcessor {
             }
         }
         if auth_changes.borrow().owner_generation != owner_generation {
-            return Err(invalid_request("Account changed while loading model catalogs; retry"));
+            return Err(invalid_request(
+                "Account changed while loading model catalogs; retry",
+            ));
         }
         // A managed edit can also change the registry without changing the account.
         // The primary route must still be valid after other catalogs have completed.
@@ -259,7 +266,9 @@ impl CatalogRequestProcessor {
             .await
             .map_err(|err| config_load_error(&err))?;
         if auth_changes.borrow().owner_generation != owner_generation {
-            return Err(invalid_request("Account changed while loading model catalogs; retry"));
+            return Err(invalid_request(
+                "Account changed while loading model catalogs; retry",
+            ));
         }
         Self::page_models(params, models).map(|response| Some(response.into()))
     }
@@ -280,8 +289,7 @@ impl CatalogRequestProcessor {
             .into_iter()
             .map(|provider| provider.id)
             .filter(|id| {
-                id != primary_provider
-                    && (id == OPENAI_PROVIDER_ID || !builtins.contains_key(id))
+                id != primary_provider && (id == OPENAI_PROVIDER_ID || !builtins.contains_key(id))
             })
             .collect()
     }

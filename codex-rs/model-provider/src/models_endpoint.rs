@@ -344,21 +344,21 @@ impl OpenAiModelsEndpoint {
                     .await
             };
             result.map_err(|mut error| {
-                    if provider_catalog
-                        && let codex_api::ApiError::Transport(TransportError::Http {
-                            url,
-                            headers,
-                            body,
-                            ..
-                        }) = &mut error
-                    {
-                        // Provider diagnostics may echo URL credentials or other secrets.
-                        *url = None;
-                        *headers = None;
-                        *body = None;
-                    }
-                    map_api_error(error)
-                })
+                if provider_catalog
+                    && let codex_api::ApiError::Transport(TransportError::Http {
+                        url,
+                        headers,
+                        body,
+                        ..
+                    }) = &mut error
+                {
+                    // Provider diagnostics may echo URL credentials or other secrets.
+                    *url = None;
+                    *headers = None;
+                    *body = None;
+                }
+                map_api_error(error)
+            })
         }?;
         if provider_catalog {
             let mut slugs = HashSet::new();

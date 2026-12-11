@@ -176,7 +176,9 @@ impl TurnRequestProcessor {
         }
     }
 
-    pub(crate) fn validate_turn_start_input(params: &TurnStartParams) -> Result<(), JSONRPCErrorError> {
+    pub(crate) fn validate_turn_start_input(
+        params: &TurnStartParams,
+    ) -> Result<(), JSONRPCErrorError> {
         validate_user_input_image_urls(&params.input)
     }
 

@@ -546,10 +546,7 @@ async fn run_compact_task_inner_impl(
         },
     )
     .await;
-    if matches!(
-        compaction_metadata.phase(),
-        CompactionPhase::StandaloneTurn
-    ) {
+    if matches!(compaction_metadata.phase(), CompactionPhase::StandaloneTurn) {
         crate::session::turn_guard::record_compacted(&sess, &turn_context).await;
     }
     sess.recompute_token_usage(&replacement_step_context.turn)

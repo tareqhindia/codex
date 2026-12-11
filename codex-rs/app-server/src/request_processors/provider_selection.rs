@@ -66,7 +66,10 @@ pub(super) fn normalize_thread_model(
     let Some((selected_provider, selected_model)) = decode(value)? else {
         return Ok(None);
     };
-    if provider.as_deref().is_some_and(|id| id != selected_provider.as_ref()) {
+    if provider
+        .as_deref()
+        .is_some_and(|id| id != selected_provider.as_ref())
+    {
         return Err(invalid_request(
             "modelProvider conflicts with the provider-qualified model",
         ));

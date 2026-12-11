@@ -10,8 +10,9 @@ fn responses_manager(
         etag: Some("provider-etag".to_string()),
         ..TestModelsEndpoint::default()
     });
-    let manager = OpenAiModelsManager::new_with_cache(cache, endpoint.clone(), /*auth_manager*/ None)
-        .with_provider_catalog();
+    let manager =
+        OpenAiModelsManager::new_with_cache(cache, endpoint.clone(), /*auth_manager*/ None)
+            .with_provider_catalog();
     (manager, endpoint)
 }
 
@@ -26,7 +27,10 @@ async fn provider_selection_external_catalog_refreshes_after_cached_catalog_exis
     for expected in [old, new] {
         assert_eq!(
             manager
-                .raw_model_catalog(RefreshStrategy::OnlineIfUncached, DEFAULT_HTTP_CLIENT_FACTORY)
+                .raw_model_catalog(
+                    RefreshStrategy::OnlineIfUncached,
+                    DEFAULT_HTTP_CLIENT_FACTORY
+                )
                 .await
                 .models,
             vec![expected]
@@ -40,11 +44,12 @@ async fn provider_selection_external_failure_clears_only_that_providers_old_cata
     let revoked = remote_model("old-model", "Previously authorized", /*priority*/ 0);
     let allowed = remote_model("other-model", "Other provider", /*priority*/ 0);
     let cache = Arc::new(TestModelsCache::default());
-    for error in [catalog_http_error(/*status*/ 503), CodexErr::Fatal("catalog error".to_string())] {
-        let (first, first_endpoint) = responses_manager(
-            cache.clone(),
-            vec![Ok(vec![revoked.clone()]), Err(error)],
-        );
+    for error in [
+        catalog_http_error(/*status*/ 503),
+        CodexErr::Fatal("catalog error".to_string()),
+    ] {
+        let (first, first_endpoint) =
+            responses_manager(cache.clone(), vec![Ok(vec![revoked.clone()]), Err(error)]);
         let (second, _) = responses_manager(cache.clone(), vec![Ok(vec![allowed.clone()])]);
         for manager in [&first, &second] {
             manager
@@ -55,7 +60,10 @@ async fn provider_selection_external_failure_clears_only_that_providers_old_cata
         assert_eq!(first.get_remote_models().await, vec![revoked.clone()]);
         assert_eq!(
             first
-                .raw_model_catalog(RefreshStrategy::OnlineIfUncached, DEFAULT_HTTP_CLIENT_FACTORY)
+                .raw_model_catalog(
+                    RefreshStrategy::OnlineIfUncached,
+                    DEFAULT_HTTP_CLIENT_FACTORY
+                )
                 .await,
             ModelsResponse::default()
         );
@@ -84,7 +92,10 @@ async fn provider_selection_external_catalog_cannot_read_or_replace_the_shared_c
         let (manager, endpoint) = responses_manager(cache.clone(), vec![Ok(vec![model.clone()])]);
         assert_eq!(
             manager
-                .raw_model_catalog(RefreshStrategy::OnlineIfUncached, DEFAULT_HTTP_CLIENT_FACTORY)
+                .raw_model_catalog(
+                    RefreshStrategy::OnlineIfUncached,
+                    DEFAULT_HTTP_CLIENT_FACTORY
+                )
                 .await
                 .models,
             vec![model]
@@ -135,6 +146,12 @@ async fn provider_selection_external_catalog_refetches_on_matching_etag() {
         .refresh_if_new_etag("provider-etag".to_string(), DEFAULT_HTTP_CLIENT_FACTORY)
         .await;
     assert_eq!(manager.get_remote_models().await, vec![new]);
-    manager.refresh_after_auth_change(DEFAULT_HTTP_CLIENT_FACTORY).await;
-    assert_eq!(endpoint.fetch_count(), 2, "unchanged credentials should not fetch on turn entry");
+    manager
+        .refresh_after_auth_change(DEFAULT_HTTP_CLIENT_FACTORY)
+        .await;
+    assert_eq!(
+        endpoint.fetch_count(),
+        2,
+        "unchanged credentials should not fetch on turn entry"
+    );
 }

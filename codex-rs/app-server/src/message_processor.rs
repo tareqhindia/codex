@@ -1633,9 +1633,10 @@ impl MessageProcessor {
                     .thread_processor
                     .acquire_thread_list_state_permit()
                     .await?;
-                if let Some((provider, model)) =
-                    provider_selection::normalize(&mut params.model, &mut params.collaboration_mode)?
-                {
+                if let Some((provider, model)) = provider_selection::normalize(
+                    &mut params.model,
+                    &mut params.collaboration_mode,
+                )? {
                     self.thread_processor
                         .select_provider_model(
                             &request_id,
@@ -1903,9 +1904,10 @@ impl MessageProcessor {
                     .thread_processor
                     .acquire_thread_list_state_permit()
                     .await?;
-                if let Some((provider, model)) =
-                    provider_selection::normalize(&mut params.model, &mut params.collaboration_mode)?
-                {
+                if let Some((provider, model)) = provider_selection::normalize(
+                    &mut params.model,
+                    &mut params.collaboration_mode,
+                )? {
                     TurnRequestProcessor::validate_turn_start_input(&params)?;
                     self.thread_processor
                         .select_provider_model(

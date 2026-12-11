@@ -846,7 +846,9 @@ impl ThreadRequestProcessor {
             .await
             .map_err(|err| config_load_error(&err))?;
         owner.check()?;
-        self.thread_watch_manager.upsert_thread(&thread_id.to_string()).await;
+        self.thread_watch_manager
+            .upsert_thread(&thread_id.to_string())
+            .await;
         self.send_reloaded_thread_settings(thread_id, &reloaded.thread)
             .await;
         owner.check()
@@ -992,8 +994,10 @@ impl ThreadRequestProcessor {
         app_server_client_version: Option<String>,
         client_mcp_extensions: ClientMcpExtensions,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        let qualified_provider =
-            provider_selection::normalize_thread_model(&mut params.model, &mut params.model_provider)?;
+        let qualified_provider = provider_selection::normalize_thread_model(
+            &mut params.model,
+            &mut params.model_provider,
+        )?;
         let mut retry = ResumeRetryState {
             qualified_provider,
             ..Default::default()
@@ -4531,7 +4535,10 @@ impl ThreadRequestProcessor {
                     request_id,
                     params,
                     &mut permit,
-                    (app_server_client_name.clone(), app_server_client_version.clone()),
+                    (
+                        app_server_client_name.clone(),
+                        app_server_client_version.clone(),
+                    ),
                     /*cold_resume_history*/ None,
                     retry.qualified_provider.as_deref(),
                 )

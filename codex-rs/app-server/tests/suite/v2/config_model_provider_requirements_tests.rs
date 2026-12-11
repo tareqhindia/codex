@@ -115,7 +115,10 @@ X-Local = "no"
 
     let selector = "codex-provider:openai:fixture-model";
     for (method, params) in [
-        ("thread/start", json!({"model": selector, "ephemeral": true})),
+        (
+            "thread/start",
+            json!({"model": selector, "ephemeral": true}),
+        ),
         (
             "thread/resume",
             json!({"threadId": &persistent.thread.id, "model": selector}),
@@ -318,7 +321,6 @@ name = "Local"
     Ok(())
 }
 
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn allowlist_denies_qualified_provider_without_contacting_it() -> Result<()> {
     let home = TempDir::new()?;
@@ -388,7 +390,10 @@ experimental_bearer_token = "fixture-denied"
         .await??;
         assert_eq!(error.error.code, -32600, "{method}: {error:?}");
         assert!(
-            error.error.message.contains("Model provider 'local' is not permitted by requirements.toml."),
+            error
+                .error
+                .message
+                .contains("Model provider 'local' is not permitted by requirements.toml."),
             "{method}: {error:?}"
         );
     }

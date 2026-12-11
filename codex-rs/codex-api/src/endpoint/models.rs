@@ -155,11 +155,15 @@ impl<T: HttpTransport> ModelsClient<T> {
             // already uses for a missing template. Keep list_models strict for
             // the official provider.
             add_external_instruction_fallbacks(&mut response)?;
-            let ModelsResponse { models } = serde_json::from_value(response).map_err(|_| ApiError::Stream("invalid external Codex model catalog".to_string()))?;
+            let ModelsResponse { models } = serde_json::from_value(response).map_err(|_| {
+                ApiError::Stream("invalid external Codex model catalog".to_string())
+            })?;
             models
         } else if response.get("data").is_some() {
             let ExternalOpenAiModelsResponse { data } =
-                serde_json::from_value(response).map_err(|_| ApiError::Stream("invalid external OpenAI model catalog".to_string()))?;
+                serde_json::from_value(response).map_err(|_| {
+                    ApiError::Stream("invalid external OpenAI model catalog".to_string())
+                })?;
             if data.iter().any(|model| model.id.trim().is_empty()) {
                 return Err(ApiError::Stream(
                     "external model catalog contains an empty ID".to_string(),
@@ -175,7 +179,6 @@ impl<T: HttpTransport> ModelsClient<T> {
         };
         Ok((models, header_etag))
     }
-
 }
 
 fn add_external_instruction_fallbacks(response: &mut Value) -> Result<(), ApiError> {

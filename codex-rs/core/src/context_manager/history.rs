@@ -960,11 +960,7 @@ impl ContextManager {
 
     /// Projects only a request snapshot. The durable history and native review
     /// inputs still own their original response items and sidecar evidence.
-    pub(crate) fn with_portable_model_history(
-        mut self,
-        model_provider: &str,
-        model: &str,
-    ) -> Self {
+    pub(crate) fn with_portable_model_history(mut self, model_provider: &str, model: &str) -> Self {
         super::model_history_portability::project_opaque_items(
             Arc::make_mut(&mut self.items),
             self.legacy_opaque_model_origin.as_ref(),
