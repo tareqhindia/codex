@@ -1044,18 +1044,126 @@ index c1b6269..923222f 100644
          name: "custom-provider".to_string(),
          base_url: Some(server.uri()),
          requires_openai_auth: true,
+diff --git a/codex-rs/app-server/tests/common/lib.rs b/codex-rs/app-server/tests/common/lib.rs
+index 7b545e9..644ef46 100644
+--- a/codex-rs/app-server/tests/common/lib.rs
++++ b/codex-rs/app-server/tests/common/lib.rs
+@@ -35,6 +35,8 @@ pub use mock_model_server::create_mock_responses_server_repeating_assistant;
+ pub use mock_model_server::create_mock_responses_server_sequence;
+ pub use mock_model_server::create_mock_responses_server_sequence_unchecked;
+ pub use models_cache::write_models_cache;
++pub use models_cache::write_models_cache_for_provider;
++pub use models_cache::write_models_cache_for_provider_with_models;
+ pub use models_cache::write_models_cache_with_models;
+ pub use responses::create_apply_patch_sse_response;
+ pub use responses::create_command_execution_sse_response;
+diff --git a/codex-rs/app-server/tests/common/models_cache.rs b/codex-rs/app-server/tests/common/models_cache.rs
+index e3de19b..16fd90d 100644
+--- a/codex-rs/app-server/tests/common/models_cache.rs
++++ b/codex-rs/app-server/tests/common/models_cache.rs
+@@ -84,6 +84,23 @@ fn preset_to_info(preset: &ModelPreset, priority: i32) -> ModelInfo {
+ /// The cache will be treated as fresh (within TTL) and used instead of fetching from the network.
+ /// Uses bundled-catalog-derived presets, converted to ModelInfo format.
+ pub fn write_models_cache(codex_home: &Path) -> std::io::Result<()> {
++    write_models_cache_with_models(codex_home, bundled_picker_models())
++}
++
++/// Write the bundled model catalog to the cache for one configured provider.
++/// External provider model managers use a provider-specific cache path.
++pub fn write_models_cache_for_provider(
++    codex_home: &Path,
++    provider_id: &str,
++) -> std::io::Result<()> {
++    write_models_cache_for_provider_with_models(
++        codex_home,
++        provider_id,
++        bundled_picker_models(),
++    )
++}
++
++fn bundled_picker_models() -> Vec<ModelInfo> {
+     // Get a stable bundled-catalog-derived preset list and filter for picker-visible entries.
+     let presets: Vec<&ModelPreset> = all_model_presets()
+         .iter()
+@@ -91,7 +108,7 @@ pub fn write_models_cache(codex_home: &Path) -> std::io::Result<()> {
+         .collect();
+     // Convert presets to ModelInfo, assigning priorities (lower = earlier in list).
+     // Priority is used for sorting, so the first model gets the lowest priority.
+-    let models: Vec<ModelInfo> = presets
++    presets
+         .iter()
+         .enumerate()
+         .map(|(idx, preset)| {
+@@ -99,9 +116,7 @@ pub fn write_models_cache(codex_home: &Path) -> std::io::Result<()> {
+             let priority = idx as i32;
+             preset_to_info(preset, priority)
+         })
+-        .collect();
+-
+-    write_models_cache_with_models(codex_home, models)
++        .collect()
+ }
+ 
+ /// Write a models_cache.json file with specific models.
+@@ -110,7 +125,27 @@ pub fn write_models_cache_with_models(
+     codex_home: &Path,
+     models: Vec<ModelInfo>,
+ ) -> std::io::Result<()> {
+-    let cache_path = codex_home.join("models_cache.json");
++    write_models_cache_at(&codex_home.join("models_cache.json"), models)
++}
++
++/// Write specific model metadata to the cache for one configured provider.
++pub fn write_models_cache_for_provider_with_models(
++    codex_home: &Path,
++    provider_id: &str,
++    models: Vec<ModelInfo>,
++) -> std::io::Result<()> {
++    let hex = b"0123456789abcdef";
++    let mut encoded_provider_id = String::with_capacity(provider_id.len().saturating_mul(2));
++    for byte in provider_id.bytes() {
++        encoded_provider_id.push(hex[(byte >> 4) as usize] as char);
++        encoded_provider_id.push(hex[(byte & 0x0f) as usize] as char);
++    }
++    let cache_dir = codex_home.join("models").join(encoded_provider_id);
++    std::fs::create_dir_all(&cache_dir)?;
++    write_models_cache_at(&cache_dir.join("models_cache.json"), models)
++}
++
++fn write_models_cache_at(cache_path: &Path, models: Vec<ModelInfo>) -> std::io::Result<()> {
+     // DateTime<Utc> serializes to RFC3339 format by default with serde
+     let fetched_at: DateTime<Utc> = Utc::now();
+     let client_version = client_version_to_whole();
 diff --git a/codex-rs/app-server/tests/suite/v2/guardian_v2_history_tests.rs b/codex-rs/app-server/tests/suite/v2/guardian_v2_history_tests.rs
-index 7f8ea10..3d512ce 100644
+index 7f8ea10..986f5db 100644
 --- a/codex-rs/app-server/tests/suite/v2/guardian_v2_history_tests.rs
 +++ b/codex-rs/app-server/tests/suite/v2/guardian_v2_history_tests.rs
+@@ -8,7 +8,7 @@ use app_test_support::ChatGptAuthFixture;
+ use app_test_support::MockResponsesConfig;
+ use app_test_support::TestAppServer;
+ use app_test_support::write_chatgpt_auth;
+-use app_test_support::write_models_cache_with_models;
++use app_test_support::write_models_cache_for_provider_with_models;
+ use axum::Json;
+ use axum::Router;
+ use axum::http::header;
 @@ -217,6 +217,7 @@ async fn guardians_retain_evidence_after_compaction_and_discard_it_after_rollbac
      let (mcp_url, mcp_server) = start_mcp_server(/*sensitive_action*/ None).await?;
      let codex_home = TempDir::new()?;
      let mut mock_config = MockResponsesConfig::new(&responses_url)
-+        .with_model_provider("openai")
++        .with_model_provider("openai-custom")
          .with_provider_name("OpenAI")
          .with_provider_config("requires_openai_auth = true\nsupports_websockets = false")
          .with_root_config("approvals_reviewer = \"auto_review\"\nmodel_auto_compact_token_limit = 1000000")
+@@ -247,7 +248,7 @@ async fn guardians_retain_evidence_after_compaction_and_discard_it_after_rollbac
+         info
+     })
+     .collect();
+-    write_models_cache_with_models(codex_home.path(), models)?;
++    write_models_cache_for_provider_with_models(codex_home.path(), "openai-custom", models)?;
+     write_chatgpt_auth(
+         codex_home.path(),
+         ChatGptAuthFixture::new("access-chatgpt").plan_type("pro"),
 diff --git a/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs b/codex-rs/app-server/tests/suite/v2/provider_selection_integration.rs
 new file mode 100644
 index 0000000..63f94f7
@@ -1608,10 +1716,18 @@ index 0000000..63f94f7
 +    Ok(())
 +}
 diff --git a/codex-rs/app-server/tests/suite/v2/thread_settings_update.rs b/codex-rs/app-server/tests/suite/v2/thread_settings_update.rs
-index dee123f..9a711be 100644
+index dee123f..ad508bf 100644
 --- a/codex-rs/app-server/tests/suite/v2/thread_settings_update.rs
 +++ b/codex-rs/app-server/tests/suite/v2/thread_settings_update.rs
-@@ -23,6 +23,7 @@ use codex_app_server_protocol::TurnStartParams;
+@@ -5,6 +5,7 @@ use app_test_support::TestAppServer;
+ use app_test_support::create_final_assistant_message_sse_response;
+ use app_test_support::create_mock_responses_server_sequence_unchecked;
+ use app_test_support::write_models_cache;
++use app_test_support::write_models_cache_for_provider;
+ use codex_app_server_protocol::JSONRPCError;
+ use codex_app_server_protocol::RequestId;
+ use codex_app_server_protocol::SandboxPolicy;
+@@ -23,6 +24,7 @@ use codex_app_server_protocol::TurnStartParams;
  use codex_app_server_protocol::TurnStartResponse;
  use codex_app_server_protocol::UserInput as V2UserInput;
  use codex_core::test_support::all_model_presets;
@@ -1619,7 +1735,7 @@ index dee123f..9a711be 100644
  use codex_protocol::config_types::CollaborationMode;
  use codex_protocol::config_types::ModeKind;
  use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
-@@ -36,6 +37,8 @@ use serde_json::json;
+@@ -36,6 +38,8 @@ use serde_json::json;
  use std::time::Duration;
  use tempfile::TempDir;
  use tokio::time::timeout;
@@ -1628,20 +1744,23 @@ index dee123f..9a711be 100644
  
  const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
  
-@@ -46,7 +49,12 @@ async fn thread_settings_update_emits_notification_and_updates_future_turns() ->
+@@ -46,8 +50,14 @@ async fn thread_settings_update_emits_notification_and_updates_future_turns() ->
      ])
      .await;
      let codex_home = TempDir::new()?;
 -    create_config_toml(codex_home.path(), &server.uri())?;
+-    write_models_cache(codex_home.path())?;
 +    MockResponsesConfig::new(&server.uri())
-+        .with_model_provider("openai")
++        .with_model_provider("openai-custom")
++        .with_provider_name("OpenAI")
 +        .with_root_config("compact_prompt = \"compact\"\nmodel_auto_compact_token_limit = 200000")
 +        .with_provider_config("supports_websockets = false")
 +        .enable_feature(Feature::FastMode)
 +        .write(codex_home.path())?;
-     write_models_cache(codex_home.path())?;
++    write_models_cache_for_provider(codex_home.path(), "openai-custom")?;
      let (model_id, service_tier_id) = service_tier_model_and_tier_id()?;
  
+     let mut mcp = TestAppServer::builder()
 diff --git a/codex-rs/codex-api/src/endpoint/external_models_tests.rs b/codex-rs/codex-api/src/endpoint/external_models_tests.rs
 new file mode 100644
 index 0000000..802ddec
