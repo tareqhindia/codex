@@ -38,6 +38,7 @@ jobs:
         run: ./rescue/desktop/windows-gates.ps1 Prepare
       - uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7
         continue-on-error: true
+        timeout-minutes: 10
         with:
           path: |
             ~/.cargo/registry/cache
@@ -51,6 +52,8 @@ jobs:
       - name: Check Rust formatting before compiling
         working-directory: codex-rs
         run: cargo fmt -- --config imports_granularity=Item --check
+      - name: Check the Windows Python used by the startup smoke
+        run: py -3.12 -I -B -c "import sys; assert sys.version_info[:2] == (3, 12); print(sys.version)"
       - uses: facebook/install-dotslash@1e4e7b3e07eaca387acb98f1d4720e0bee8dbb6a
       - uses: taiki-e/install-action@44c6d64aa62cd779e873306675c7a58e86d6d532
         with:
@@ -74,12 +77,16 @@ jobs:
       - uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7
         id: debug-cache
         continue-on-error: true
+        timeout-minutes: 15
         if: steps.compile-cache-key.outputs.key != ''
         with:
           path: |
             ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/.fingerprint
             ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/build
             ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/deps
+            ${{ env.CARGO_TARGET_DIR }}/debug/.fingerprint
+            ${{ env.CARGO_TARGET_DIR }}/debug/build
+            ${{ env.CARGO_TARGET_DIR }}/debug/deps
           key: ${{ steps.compile-cache-key.outputs.key }}-debug
       - name: Run affected native and rescue suites
         run: ./rescue/desktop/windows-gates.ps1 Test
@@ -87,6 +94,7 @@ jobs:
         run: ./rescue/desktop/windows-gates.ps1 ReleaseCapacity
       - uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7
         continue-on-error: true
+        timeout-minutes: 15
         id: release-cache
         if: steps.compile-cache-key.outputs.key != ''
         with:
@@ -94,32 +102,18 @@ jobs:
             ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/.fingerprint
             ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/build
             ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/deps
+            ${{ env.CARGO_TARGET_DIR }}/release/.fingerprint
+            ${{ env.CARGO_TARGET_DIR }}/release/build
+            ${{ env.CARGO_TARGET_DIR }}/release/deps
           key: ${{ steps.compile-cache-key.outputs.key }}-release
       - name: Build and verify the native candidate
         run: ./rescue/desktop/windows-gates.ps1 Build
       - name: Bound compiled caches before saving
         id: compiled-cache-size
         continue-on-error: true
+        timeout-minutes: 3
         if: steps.compile-cache-key.outputs.key != ''
         run: ./rescue/desktop/windows-gates.ps1 CacheSize
-      - uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7
-        continue-on-error: true
-        if: success() && steps.debug-cache.outputs.cache-hit != 'true' && steps.compiled-cache-size.outputs.debug == 'yes'
-        with:
-          path: |
-            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/.fingerprint
-            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/build
-            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/deps
-          key: ${{ steps.compile-cache-key.outputs.key }}-debug
-      - uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7
-        continue-on-error: true
-        if: success() && steps.release-cache.outputs.cache-hit != 'true' && steps.compiled-cache-size.outputs.release == 'yes'
-        with:
-          path: |
-            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/.fingerprint
-            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/build
-            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/deps
-          key: ${{ steps.compile-cache-key.outputs.key }}-release
       - name: End resource collection
         if: always()
         run: ./rescue/desktop/windows-gates.ps1 Finish
@@ -137,3 +131,29 @@ jobs:
           path: ${{ env.RESCUE_DESKTOP_BUNDLE }}
           if-no-files-found: error
           retention-days: 7
+      - uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        continue-on-error: true
+        timeout-minutes: 10
+        if: success() && steps.debug-cache.outputs.cache-hit != 'true' && steps.compiled-cache-size.outputs.debug == 'yes'
+        with:
+          path: |
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/.fingerprint
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/build
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/deps
+            ${{ env.CARGO_TARGET_DIR }}/debug/.fingerprint
+            ${{ env.CARGO_TARGET_DIR }}/debug/build
+            ${{ env.CARGO_TARGET_DIR }}/debug/deps
+          key: ${{ steps.compile-cache-key.outputs.key }}-debug
+      - uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        continue-on-error: true
+        timeout-minutes: 10
+        if: success() && steps.release-cache.outputs.cache-hit != 'true' && steps.compiled-cache-size.outputs.release == 'yes'
+        with:
+          path: |
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/.fingerprint
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/build
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/deps
+            ${{ env.CARGO_TARGET_DIR }}/release/.fingerprint
+            ${{ env.CARGO_TARGET_DIR }}/release/build
+            ${{ env.CARGO_TARGET_DIR }}/release/deps
+          key: ${{ steps.compile-cache-key.outputs.key }}-release

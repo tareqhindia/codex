@@ -72,7 +72,28 @@ function Measure-Workers([string]$Lane) {
 }
 
 function Assert-CleanTree {
+    if ((git -C $repo rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Unexpected candidate revision.' }
     if (git -C $repo status --porcelain) { throw 'Unexpected change to the source tree.' }
+}
+
+function Assert-WindowsX64Binary([string]$Path) {
+    $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($Path))
+    try {
+        if ($reader.BaseStream.Length -lt 64 -or $reader.ReadUInt16() -ne 0x5a4d) {
+            throw "Missing DOS executable header in $Path."
+        }
+        $reader.BaseStream.Position = 0x3c
+        $header = $reader.ReadUInt32()
+        if ($header -gt ($reader.BaseStream.Length - 24)) {
+            throw "Invalid PE header offset in $Path."
+        }
+        $reader.BaseStream.Position = $header
+        if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {
+            throw "Expected an x64 PE header in $Path."
+        }
+    } finally {
+        $reader.Dispose()
+    }
 }
 
 if ($Phase -eq 'Sample') {
@@ -91,6 +112,9 @@ if ($Phase -eq 'Sample') {
             } | ConvertTo-Json -Depth 4 -Compress | Add-Content -LiteralPath (Join-Path $Receipts 'resources.jsonl') -Encoding utf8
             Start-Sleep -Seconds 15
         }
+    } catch {
+        [IO.File]::WriteAllText((Join-Path $Receipts 'sampler-error'), $_.Exception.Message)
+        throw
     } finally {
         [IO.File]::WriteAllText((Join-Path $Receipts 'sampler-exited'), '')
     }
@@ -105,13 +129,19 @@ if ($Phase -eq 'Finish') {
         while (-not (Test-Path -LiteralPath $exited) -and $timer.Elapsed.TotalSeconds -lt 20) {
             Start-Sleep -Milliseconds 250
         }
+        $sampleLog = Join-Path $env:RESCUE_DESKTOP_RECEIPTS 'resources.jsonl'
+        if (-not (Test-Path -LiteralPath $exited -PathType Leaf) -or
+            (Test-Path -LiteralPath (Join-Path $env:RESCUE_DESKTOP_RECEIPTS 'sampler-error')) -or
+            -not (Test-Path -LiteralPath $sampleLog -PathType Leaf) -or
+            (Get-Item -LiteralPath $sampleLog).Length -eq 0) {
+            throw 'The resource sampler did not finish with usable telemetry.'
+        }
     }
     return
 }
 
 if ($Phase -eq 'Prepare') {
     Assert-CleanTree
-    if ((git -C $repo rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Unexpected candidate revision.' }
     git -C $repo merge-base --is-ancestor $baseline HEAD
     if ((git -C $repo rev-parse "$baseline^{tree}") -cne $tree) { throw 'Official tree pin differs.' }
     git -C $repo diff --check $baseline HEAD
@@ -136,6 +166,7 @@ if ($Phase -eq 'Prepare') {
         "RESCUE_DESKTOP_RECEIPTS=$receipts"
         "RESCUE_DESKTOP_BUNDLE=$bundle"
         "CARGO_TARGET_DIR=$targetDirectory"
+        "STABLE_GIT_COMMIT=$($env:GITHUB_SHA)"
         "TEMP=$scratch"
         "TMP=$scratch"
     ) | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
@@ -207,11 +238,16 @@ try {
         $sizes = [ordered]@{}
         foreach ($profile in @('debug', 'release')) {
             $cap = if ($profile -eq 'debug') { 2GB } else { 4GB }
-            $profilePath = Join-Path $env:CARGO_TARGET_DIR "$target/$profile"
             $bytes = 0L
-            foreach ($directory in @('.fingerprint','build','deps')) {
-                $files = Get-ChildItem -LiteralPath (Join-Path $profilePath $directory) -File -Recurse -Force
-                $bytes += [long](($files | Measure-Object Length -Sum).Sum)
+            foreach ($layout in @("$target/$profile", $profile)) {
+                $profilePath = Join-Path $env:CARGO_TARGET_DIR $layout
+                foreach ($directory in @('.fingerprint','build','deps')) {
+                    $cachePath = Join-Path $profilePath $directory
+                    if (Test-Path -LiteralPath $cachePath -PathType Container) {
+                        $files = Get-ChildItem -LiteralPath $cachePath -File -Recurse -Force
+                        $bytes += [long](($files | Measure-Object Length -Sum).Sum)
+                    }
+                }
             }
             # Leave room under the standard cache allowance for registry/git data.
             $save = if ($bytes -gt 0 -and $bytes -le $cap) { 'yes' } else { 'no' }
@@ -239,8 +275,12 @@ try {
             'suite::v2::config_requirements_application::'
             'suite::v2::config_requirements_desktop::'
             'suite::v2::config_model_provider_requirements::'
+            'suite::v2::config_server::'
             'suite::v2::initialize::'
+            'suite::v2::model_list::'
+            'suite::v2::model_list_requirements_tests::'
             'schema_fixture'
+            'experimental_precomputed_exports_match_generated'
             'provider_selection'
             'provider_selection_external_'
             'turn_guard'
@@ -253,11 +293,15 @@ try {
             'provider_context_percent_'
             'auth_env_telemetry'
             'thread_settings_update'
+            'suite::v2::thread_revert::'
+            'request_processors::thread_lifecycle::listener_shutdown_tests::revert_settles_interrupts_before_replacing_a_runtime'
             'suite::v2::guardian_v2::history::'
             'stream_error_allows_next_turn'
             'stream_no_completed'
         )
         $filter = ($gates | ForEach-Object { "test($_)" }) -join ' | '
+        cargo clippy --locked -j $compileWorkers --all-targets --no-deps @lintPackages -- -D warnings *>&1 |
+            Tee-Object -FilePath (Join-Path $receipts 'clippy.log')
         $listPath = Join-Path $receipts 'selected-tests.json'
         cargo nextest list --locked -j $compileWorkers @packages -E $filter --message-format json | Set-Content -LiteralPath $listPath -Encoding utf8
         $selected = Get-Content -LiteralPath $listPath -Raw | ConvertFrom-Json -AsHashtable
@@ -270,7 +314,8 @@ try {
                 throw "No matching test for $gate."
             }
         }
-        cargo clippy --locked -j $compileWorkers --all-targets --no-deps @lintPackages -- -D warnings
+        cargo build --locked -j $compileWorkers --target $target -p codex-code-mode-host --bin codex-code-mode-host
+        Assert-WindowsX64Binary (Join-Path $env:CARGO_TARGET_DIR "$target/debug/codex-code-mode-host.exe")
         $testWorkers = Measure-Workers TestRun
         try {
             cargo nextest run --locked -j $compileWorkers --test-threads $testWorkers --no-fail-fast --success-output immediate @packages -E $filter *>&1 |
@@ -294,14 +339,21 @@ try {
     $buildArgs = @()
     foreach ($binary in $binaries) { $buildArgs += @('--bin', $binary) }
     Assert-VolumeRoom $env:CARGO_TARGET_DIR 20GB
+    if ($env:STABLE_GIT_COMMIT -cne $env:GITHUB_SHA) {
+        throw 'The build stamp does not match the verified source.'
+    }
     $releaseWorkers = Measure-Workers Release
-    cargo build --locked -j $releaseWorkers --release --target $target @buildArgs
+    cargo build --locked -j $releaseWorkers --release --target $target --timings @buildArgs *>&1 |
+        Tee-Object -FilePath (Join-Path $receipts 'release-build.log')
+    Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'cargo-timings/cargo-timing.html') -Destination $receipts
+    Assert-CleanTree
     $release = Join-Path $env:CARGO_TARGET_DIR "$target/release"
     $bundle = $env:RESCUE_DESKTOP_BUNDLE
     $identities = [ordered]@{}
     foreach ($binary in $binaries) {
         $name = "$binary.exe"
         $candidate = Join-Path $release $name
+        Assert-WindowsX64Binary $candidate
         $identities[$name] = @{
             bytes = (Get-Item -LiteralPath $candidate).Length
             sha256 = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -309,7 +361,12 @@ try {
     }
     Write-Receipt (Join-Path $receipts 'binaries.json') @{
         source = $env:GITHUB_SHA
+        tree = git -C $repo rev-parse 'HEAD^{tree}'
         baseline = $baseline
+        runId = $env:GITHUB_RUN_ID
+        runAttempt = $env:GITHUB_RUN_ATTEMPT
+        target = $target
+        toolchain = (rustc -Vv) -join [Environment]::NewLine
         uiVersion = '26.1209.2770.0'
         runtimeVersion = '0.177.1'
         binaries = $identities
@@ -324,7 +381,15 @@ try {
         }
     }
     Assert-CleanTree
-    foreach ($binary in $binaries) { Copy-Item -LiteralPath (Join-Path $release "$binary.exe") -Destination $bundle }
+    foreach ($name in $identities.Keys) {
+        $staged = Join-Path $bundle $name
+        Copy-Item -LiteralPath (Join-Path $release $name) -Destination $staged
+        $hash = (Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ((Get-Item -LiteralPath $staged).Length -ne $identities[$name].bytes -or
+            $hash -cne $identities[$name].sha256) {
+            throw "Staged binary differs from the qualified build for $name."
+        }
+    }
     Copy-Item -LiteralPath (Join-Path $receipts 'binaries.json') -Destination (Join-Path $bundle 'candidate-manifest.json')
 } finally {
     Pop-Location

@@ -10,6 +10,8 @@ The approved-branch Windows workflow verifies the source and formatting, runs th
 
 After artifact verification, run the retained 85-request two-cycle checker on the candidate in a new isolated profile. Keep the same predicates for repeated automatic Compact, the occupied next-window slot, and recall on the same thread. An authenticated owner-operated Desktop test then verifies the picker, current native policy, context preservation and switching, Compact and Retry, and a cold restart. An independent provider observation is required for a provider-side counter reset claim. Preserve the prior live request limits and postponed integrations.
 
+Set `CODEX_RESCUE_MIXED_MODEL_PICKER=1` only in the qualified isolated launcher's child process environment. This opts that App Server process into combining authorized provider rows in the Desktop picker. The native unscoped catalog stays in effect by default and when the mixed picker has no additional rows. Named catalog requests and organization policy checks retain their native behavior.
+
 ## Windows updates and rollback
 
 Keep the official installation on its usual update path with its normal icon and signed package. An isolated launch may use only an approved pair of Desktop package version and executable/ASAR hashes, candidate revision and binary hashes, and a separately verified test profile. When an update changes the match, withhold the isolated candidate and repeat qualification. The original app keeps its usual launch path.
