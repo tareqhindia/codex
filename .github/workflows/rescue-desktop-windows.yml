@@ -1,0 +1,139 @@
+name: Rescue Desktop compatibility on Windows
+on:
+  push:
+    branches: ["rescue/desktop-approved-v*"]
+permissions:
+  contents: read
+concurrency:
+  group: rescue-desktop-windows
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.repository == 'tareqhindia/codex' && github.event.repository.private == false
+    runs-on: windows-2025
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+      CARGO_INCREMENTAL: "0"
+      LIBSQLITE3_FLAGS: SQLITE_DISABLE_INTRINSIC
+      RUST_MIN_STACK: "8388608"
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_SPLIT_DEBUGINFO: "off"
+      CARGO_PROFILE_TEST_SPLIT_DEBUGINFO: "off"
+    steps:
+      - name: Enable long paths on the hosted runner
+        run: |
+          Set-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -Value 1
+          git config --global core.longpaths true
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 32
+          persist-credentials: false
+      - name: Verify source and start resource collection
+        run: ./rescue/desktop/windows-gates.ps1 Prepare
+      - uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+          key: rescue-desktop-deps-68bee04c-rust1.99.1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('codex-rs/Cargo.lock') }}
+      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy, rust-src
+      - name: Check Rust formatting before compiling
+        working-directory: codex-rs
+        run: cargo fmt -- --config imports_granularity=Item --check
+      - uses: facebook/install-dotslash@1e4e7b3e07eaca387acb98f1d4720e0bee8dbb6a
+      - uses: taiki-e/install-action@44c6d64aa62cd779e873306675c7a58e86d6d532
+        with:
+          tool: cargo-nextest@0.9.111
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+        with:
+          version: 0.9.8
+          enable-cache: false
+      - uses: ./.github/actions/setup-msvc-env
+        with:
+          target: x86_64-pc-windows-msvc
+      - uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: x86_64-pc-windows-msvc
+      - name: Verify capacity before compiled-cache restore and testing
+        run: ./rescue/desktop/windows-gates.ps1 TestCapacity
+      - name: Derive the compiled-cache key from the active build environment
+        id: compile-cache-key
+        continue-on-error: true
+        run: ./rescue/desktop/windows-gates.ps1 CacheKey
+      - uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        id: debug-cache
+        continue-on-error: true
+        if: steps.compile-cache-key.outputs.key != ''
+        with:
+          path: |
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/.fingerprint
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/build
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/deps
+          key: ${{ steps.compile-cache-key.outputs.key }}-debug
+      - name: Run affected native and rescue suites
+        run: ./rescue/desktop/windows-gates.ps1 Test
+      - name: Verify capacity before Release cache restore
+        run: ./rescue/desktop/windows-gates.ps1 ReleaseCapacity
+      - uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        continue-on-error: true
+        id: release-cache
+        if: steps.compile-cache-key.outputs.key != ''
+        with:
+          path: |
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/.fingerprint
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/build
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/deps
+          key: ${{ steps.compile-cache-key.outputs.key }}-release
+      - name: Build and verify the native candidate
+        run: ./rescue/desktop/windows-gates.ps1 Build
+      - name: Bound compiled caches before saving
+        id: compiled-cache-size
+        continue-on-error: true
+        if: steps.compile-cache-key.outputs.key != ''
+        run: ./rescue/desktop/windows-gates.ps1 CacheSize
+      - uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        continue-on-error: true
+        if: success() && steps.debug-cache.outputs.cache-hit != 'true' && steps.compiled-cache-size.outputs.debug == 'yes'
+        with:
+          path: |
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/.fingerprint
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/build
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/deps
+          key: ${{ steps.compile-cache-key.outputs.key }}-debug
+      - uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        continue-on-error: true
+        if: success() && steps.release-cache.outputs.cache-hit != 'true' && steps.compiled-cache-size.outputs.release == 'yes'
+        with:
+          path: |
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/.fingerprint
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/build
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/deps
+          key: ${{ steps.compile-cache-key.outputs.key }}-release
+      - name: End resource collection
+        if: always()
+        run: ./rescue/desktop/windows-gates.ps1 Finish
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        if: always() && env.RESCUE_DESKTOP_RECEIPTS != ''
+        with:
+          name: desktop-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.RESCUE_DESKTOP_RECEIPTS }}
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        if: success()
+        with:
+          name: desktop-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.RESCUE_DESKTOP_BUNDLE }}
+          if-no-files-found: error
+          retention-days: 7
