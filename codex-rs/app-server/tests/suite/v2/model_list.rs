@@ -296,7 +296,25 @@ async fn model_list_discovers_https_gateway_uses_codex_catalog() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn model_list_named_https_gateway_uses_its_standard_catalog() -> Result<()> {
+    let response = ResponseTemplate::new(200).set_body_json(json!({
+        "object": "list",
+        "data": [{"id": "gateway-coder", "object": "model"}]
+    }));
+    let picker = https_gateway_picker_ids_for(response, /*named*/ true).await?;
+    assert_eq!(picker, ["gateway-coder"]);
+    Ok(())
+}
+
 async fn https_gateway_picker_ids(response: ResponseTemplate) -> Result<Vec<String>> {
+    https_gateway_picker_ids_for(response, /*named*/ false).await
+}
+
+async fn https_gateway_picker_ids_for(
+    response: ResponseTemplate,
+    named: bool,
+) -> Result<Vec<String>> {
     let home = TempDir::new()?;
     let gateway = MockServer::start().await;
     let (origin, ca, _tls) = https_mock_server(home.path(), &gateway).await?;
@@ -335,7 +353,10 @@ env_key = "GATEWAY_TEST_KEY"
     let result: ModelListResponse = app
         .request(|request_id| ClientRequest::ModelList {
             request_id,
-            params: ModelListParams::default(),
+            params: ModelListParams {
+                model_provider: named.then(|| "gateway".to_string()),
+                ..Default::default()
+            },
         })
         .await?;
     Ok(result.data.into_iter().map(|model| model.id).collect())
