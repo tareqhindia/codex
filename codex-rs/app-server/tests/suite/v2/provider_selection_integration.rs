@@ -786,7 +786,7 @@ async fn read_provider_transaction_thread(
             include_turns: true,
         })
         .await?;
-    Ok(timeout(WAIT, mcp.read_response(id)).await??)
+    timeout(WAIT, mcp.read_response(id)).await?
 }
 
 async fn cold_resume_provider_transaction(
