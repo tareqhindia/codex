@@ -103,7 +103,7 @@ pub(super) fn project_opaque_items(
                 checkpoint_tag = ?envelope
                     .item
                     .id()
-                    .map(crate::guardian::guardian_checkpoint_diagnostic_tag),
+                    .map(|id| crate::guardian::guardian_checkpoint_diagnostic_tag(id.as_str())),
                 origin_present = origin.is_some(),
                 origin_matches_provider,
                 producer_model_matches,

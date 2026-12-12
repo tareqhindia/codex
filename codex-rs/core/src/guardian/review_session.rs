@@ -533,7 +533,7 @@ async fn run_review_on_session(
                     checkpoint_tag = ?policy
                         .parent_compaction(params.parent_history.annotated_items())?
                         .and_then(|item| item.id())
-                        .map(crate::guardian::guardian_checkpoint_diagnostic_tag),
+                        .map(|id| crate::guardian::guardian_checkpoint_diagnostic_tag(id.as_str())),
                     checkpoint_matches_reviewer_history = loaded_parent_checkpoint,
                 );
             }
@@ -579,7 +579,7 @@ async fn run_review_on_session(
                     checkpoint_tag = ?policy
                         .parent_compaction(params.parent_history.annotated_items())?
                         .and_then(|item| item.id())
-                        .map(crate::guardian::guardian_checkpoint_diagnostic_tag),
+                        .map(|id| crate::guardian::guardian_checkpoint_diagnostic_tag(id.as_str())),
                     checkpoint_matches_reviewer_history = loaded_parent_checkpoint,
                 );
             }

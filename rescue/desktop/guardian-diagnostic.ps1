@@ -265,10 +265,16 @@ try {
             (Join-Path $env:CARGO_TARGET_DIR 'debug/deps')
         )
         $bytes = 0L
+        $excludedExecutableBytes = 0L
         foreach ($directory in $directories) {
             if (Test-Path -LiteralPath $directory -PathType Container) {
-                $bytes += [long](Get-ChildItem -LiteralPath $directory -File -Recurse -Force |
-                    Measure-Object -Property Length -Sum).Sum
+                $files = @(Get-ChildItem -LiteralPath $directory -File -Recurse -Force)
+                if ([IO.Path]::GetFileName($directory) -eq 'deps') {
+                    $excluded = @($files | Where-Object Extension -eq '.exe')
+                    $excludedExecutableBytes += [long](($excluded | Measure-Object -Property Length -Sum).Sum)
+                    $files = @($files | Where-Object Extension -ne '.exe')
+                }
+                $bytes += [long](($files | Measure-Object -Property Length -Sum).Sum)
             }
         }
         $cacheable = $bytes -le 4GB
@@ -286,6 +292,7 @@ try {
             compiledBytes = $bytes
             compiledMaximumBytes = 4GB
             compiledCacheable = $cacheable
+            excludedDependencyExecutablesBytes = $excludedExecutableBytes
             dependencyBytes = $dependencyBytes
             dependencyMaximumBytes = 2GB
             dependenciesCacheable = $dependenciesCacheable

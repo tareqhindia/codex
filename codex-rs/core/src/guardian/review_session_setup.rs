@@ -62,7 +62,7 @@ impl PreparedGuardianContext {
                 checkpoint_tag = ?parent_compaction
                     .as_ref()
                     .and_then(|item| item.id())
-                    .map(crate::guardian::guardian_checkpoint_diagnostic_tag),
+                    .map(|id| crate::guardian::guardian_checkpoint_diagnostic_tag(id.as_str())),
                 context_mode = context_mode.as_str(),
             );
         }
@@ -179,7 +179,7 @@ impl PreparedGuardianContext {
                     .parent_compaction
                     .as_ref()
                     .and_then(|item| item.id())
-                    .map(crate::guardian::guardian_checkpoint_diagnostic_tag),
+                    .map(|id| crate::guardian::guardian_checkpoint_diagnostic_tag(id.as_str())),
                 initial_history_contains_checkpoint,
                 selected_mode,
             );
@@ -303,7 +303,7 @@ impl PreparedGuardianContext {
                         .parent_compaction
                         .as_ref()
                         .and_then(|item| item.id())
-                        .map(crate::guardian::guardian_checkpoint_diagnostic_tag),
+                        .map(|id| crate::guardian::guardian_checkpoint_diagnostic_tag(id.as_str())),
                     checkpoint_matches_after_bind,
                     fresh_parent_checkpoint = state.fresh_parent_checkpoint,
                 );
