@@ -289,6 +289,9 @@ sandbox_mode = "read-only"
 cli_auth_credentials_store = "file"
 model_auto_compact_token_limit = 1000000
 
+[model_providers.openai]
+supports_websockets = false
+
 [features]
 default_mode_request_user_input = true
 guardian_approval = true
