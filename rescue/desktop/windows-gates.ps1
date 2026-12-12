@@ -85,7 +85,19 @@ function Measure-Workers([string]$Lane) {
 
 function Assert-CleanTree {
     if ((git -C $repo rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Unexpected candidate revision.' }
-    if (git -C $repo status --porcelain) { throw 'Unexpected change to the source tree.' }
+    $status = @(git -C $repo status --porcelain)
+    if ($env:RESCUE_DESKTOP_RECEIPTS -and (Test-Path -LiteralPath $env:RESCUE_DESKTOP_RECEIPTS -PathType Container)) {
+        Write-Receipt (Join-Path $env:RESCUE_DESKTOP_RECEIPTS "source-state-$Phase.json") @{
+            source = $env:GITHUB_SHA
+            phase = $Phase
+            status = $status
+        }
+        if ($status.Count -gt 0) {
+            git -C $repo diff --no-ext-diff --binary HEAD |
+                Set-Content -LiteralPath (Join-Path $env:RESCUE_DESKTOP_RECEIPTS "source-diff-$Phase.patch") -Encoding utf8
+        }
+    }
+    if ($status.Count -gt 0) { throw "Unexpected change to the source tree: $($status -join '; ')" }
 }
 
 function Assert-WindowsX64Binary([string]$Path) {
@@ -329,9 +341,15 @@ try {
     if ($Phase -eq 'Schema') {
         Assert-VolumeRoom $env:CARGO_TARGET_DIR 28GB
         $compileWorkers = Measure-Workers Validation
-        cargo run --locked -j $compileWorkers -p codex-config-schema --bin codex-write-config-schema *>&1 |
-            Tee-Object -FilePath (Join-Path $receipts 'config-schema.log')
         Assert-CleanTree
+        $generatedSchema = Join-Path $receipts 'config-schema.generated.json'
+        cargo run --locked -j $compileWorkers -p codex-config-schema --bin codex-write-config-schema -- --out $generatedSchema *>&1 |
+            Tee-Object -FilePath (Join-Path $receipts 'config-schema.log')
+        try {
+            py -3.12 -I -B (Join-Path $PSScriptRoot 'check-config-schema.py') --repo $repo --generated $generatedSchema --receipts $receipts
+        } finally {
+            Assert-CleanTree
+        }
         return
     }
     if ($Phase -eq 'Test') {
@@ -353,6 +371,7 @@ try {
             'suite::v2::model_list::'
             'suite::v2::model_list_requirements_tests::'
             'schema_fixture'
+            'config_schema_matches_fixture'
             'experimental_precomputed_exports_match_generated'
             'provider_selection'
             'provider_selection_external_'
