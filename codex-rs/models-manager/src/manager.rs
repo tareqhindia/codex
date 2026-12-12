@@ -400,6 +400,9 @@ pub struct ModelCatalogSettings {
     cache: Option<Arc<dyn ModelsCache>>,
     pub api_key_model_discovery_default: bool,
     pub skip_bundled_seed: bool,
+    /// Runtime-only opt-in for provider-owned Responses catalogs.
+    /// Native unscoped discovery retains its bundled fallback and cache policy.
+    pub responses_provider_catalog: bool,
     // Before the host publishes a live change, each thread uses its configured default.
     live_discovery: Arc<std::sync::Mutex<Option<bool>>>,
 }

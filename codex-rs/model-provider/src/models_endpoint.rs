@@ -157,6 +157,7 @@ fn model_info_for_external_id(id: String) -> ModelInfo {
 /// Provider-owned OpenAI-compatible `/models` endpoint.
 #[derive(Debug)]
 pub(crate) struct OpenAiModelsEndpoint {
+    responses_model_catalog: bool,
     provider_info: ModelProviderInfo,
     auth_manager: Option<Arc<AuthManager>>,
     gateway_auth_manager: Option<Result<Arc<GatewayAuthManager>, String>>,
@@ -187,12 +188,19 @@ impl OpenAiModelsEndpoint {
             ClientRedirectPolicy::Default
         };
         Self {
+            responses_model_catalog: true,
             runtime_auth: None,
             provider_info,
             auth_manager,
             gateway_auth_manager,
             transport_builder: Arc::new(RouteAwareModelsTransportBuilder { redirect_policy }),
         }
+    }
+
+    /// Select provider-owned discovery only for an explicitly opted-in catalog.
+    pub(crate) fn with_responses_model_catalog(mut self, enabled: bool) -> Self {
+        self.responses_model_catalog = enabled;
+        self
     }
 
     /// Use the same runtime owner as the harness's model sessions.
@@ -329,7 +337,7 @@ impl OpenAiModelsEndpoint {
                 .await?;
             let client = ModelsClient::new(transport, api_provider, api_auth)
                 .with_telemetry(Some(request_telemetry));
-            let result = if supports_responses_model_catalog(&self.provider_info) {
+            let result = if self.supports_responses_model_catalog() {
                 client
                     .list_external_models(request_url, HeaderMap::new(), model_info_for_external_id)
                     .await
@@ -400,6 +408,7 @@ impl ModelsEndpointClient for OpenAiModelsEndpoint {
             headers.retain(|name, _| !name.eq_ignore_ascii_case("originator"));
         }
         Some(Arc::new(Self {
+            responses_model_catalog: self.responses_model_catalog,
             provider_info,
             auth_manager: self.auth_manager.clone(),
             gateway_auth_manager: self.gateway_auth_manager.clone(),
@@ -449,7 +458,7 @@ impl ModelsEndpointClient for OpenAiModelsEndpoint {
     }
 
     fn supports_responses_model_catalog(&self) -> bool {
-        supports_responses_model_catalog(&self.provider_info)
+        self.responses_model_catalog && supports_responses_model_catalog(&self.provider_info)
     }
 
     fn uses_codex_backend(&self) -> ModelsEndpointFuture<'_, bool> {
