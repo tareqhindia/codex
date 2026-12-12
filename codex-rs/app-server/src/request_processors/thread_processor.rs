@@ -3188,26 +3188,25 @@ impl ThreadRequestProcessor {
         let response_history = thread_history.clone();
         let staging = registered.is_some();
         let trace = self.request_trace_context(request_id).await;
+        // Keep both native startup futures off the RPC worker stack.
         let resumed = if staging {
-            self.thread_manager
-                .resume_thread_for_provider_replacement(
-                    config,
-                    thread_history,
-                    Arc::clone(&self.auth_manager),
-                    trace,
-                    client_mcp_extensions,
-                )
-                .await
+            Box::pin(self.thread_manager.resume_thread_for_provider_replacement(
+                config,
+                thread_history,
+                Arc::clone(&self.auth_manager),
+                trace,
+                client_mcp_extensions,
+            ))
+            .await
         } else {
-            self.thread_manager
-                .resume_thread_with_history(
-                    config,
-                    thread_history,
-                    Arc::clone(&self.auth_manager),
-                    trace,
-                    client_mcp_extensions,
-                )
-                .await
+            Box::pin(self.thread_manager.resume_thread_with_history(
+                config,
+                thread_history,
+                Arc::clone(&self.auth_manager),
+                trace,
+                client_mcp_extensions,
+            ))
+            .await
         };
         let NewThread {
             thread_id: resumed_thread_id,
