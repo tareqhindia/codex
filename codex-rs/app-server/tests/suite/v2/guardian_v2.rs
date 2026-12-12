@@ -8,10 +8,13 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Result;
+use app_test_support::CLEARED_OPENAI_AUTH_ENV;
+use app_test_support::ChatGptAuthFixture;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
 use app_test_support::create_fake_rollout;
 use app_test_support::rollout_path;
+use app_test_support::write_chatgpt_auth;
 use app_test_support::write_models_cache_with_models;
 use axum::Json;
 use axum::Router;
@@ -49,6 +52,7 @@ use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::UserInput;
+use codex_config::types::AuthCredentialsStoreMode;
 use codex_features::Feature;
 use codex_state::StateRuntime;
 use codex_utils_absolute_path::test_support::PathExt;
@@ -136,14 +140,32 @@ async fn resumed_thread_does_not_wait_for_guardian_websocket_warmup() -> Result<
         responses_server.uri().trim_start_matches("ws://")
     );
     let codex_home = TempDir::new()?;
-    MockResponsesConfig::new(&responses_url)
-        .with_model_provider("openai")
-        .with_provider_name("OpenAI")
-        .with_provider_config("supports_websockets = false")
-        .with_root_config("approvals_reviewer = \"auto_review\"")
-        .with_extra_config("[features.guardianv2]\nenabled = true")
-        .enable_feature(Feature::GuardianApproval)
-        .write(codex_home.path())?;
+    std::fs::write(
+        codex_home.path().join("config.toml"),
+        format!(
+            r#"
+model = "{MODEL}"
+model_provider = "openai"
+openai_base_url = "{responses_url}/v1"
+chatgpt_base_url = "{responses_url}"
+approval_policy = "never"
+approvals_reviewer = "auto_review"
+sandbox_mode = "read-only"
+cli_auth_credentials_store = "file"
+
+[features]
+guardian_approval = true
+
+[features.guardianv2]
+enabled = true
+"#
+        ),
+    )?;
+    write_chatgpt_auth(
+        codex_home.path(),
+        ChatGptAuthFixture::new("access-chatgpt").plan_type("pro"),
+        AuthCredentialsStoreMode::File,
+    )?;
     let config = load_default_config_for_test(&codex_home).await;
     let mut model = codex_core::test_support::construct_model_info_offline(MODEL, &config);
     model.node_repl_auto_review_required = true;
@@ -158,6 +180,7 @@ async fn resumed_thread_does_not_wait_for_guardian_websocket_warmup() -> Result<
     )?;
     let mut app_server = TestAppServer::builder()
         .with_codex_home(codex_home.path())
+        .with_env_overrides(CLEARED_OPENAI_AUTH_ENV)
         .build_initialized_with_timeout(TIMEOUT)
         .await?;
 

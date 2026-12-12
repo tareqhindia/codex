@@ -4,15 +4,19 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use anyhow::Result;
+use app_test_support::CLEARED_OPENAI_AUTH_ENV;
 use app_test_support::ChatGptAuthFixture;
-use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
 use app_test_support::write_chatgpt_auth;
 use app_test_support::write_models_cache_with_models;
 use axum::Json;
 use axum::Router;
 use axum::extract::State;
+use axum::extract::ws::WebSocketUpgrade;
+use axum::http::HeaderMap;
+use axum::http::StatusCode;
 use axum::http::header;
+use axum::response::IntoResponse;
 use axum::routing::get;
 use codex_app_server_protocol::ApprovalsReviewer;
 use codex_app_server_protocol::AskForApproval;
@@ -31,7 +35,6 @@ use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::UserInput;
 use codex_config::types::AuthCredentialsStoreMode;
-use codex_features::Feature;
 use codex_rollout::RolloutItem;
 use core_test_support::load_default_config_for_test;
 use core_test_support::responses;
@@ -163,7 +166,22 @@ async fn guardians_retain_evidence_after_compaction_and_resume(
     let router = Router::new()
         .route(
             "/v1/responses",
-            get(luna_websocket).post({
+            get(
+                |state: State<Arc<MockResponsesState>>,
+                 headers: HeaderMap,
+                 websocket: WebSocketUpgrade| async move {
+                    if headers
+                        .get("x-codex-guardian")
+                        .and_then(|value| value.to_str().ok())
+                        == Some("classifier")
+                    {
+                        luna_websocket(state, websocket).await.into_response()
+                    } else {
+                        StatusCode::UPGRADE_REQUIRED.into_response()
+                    }
+                },
+            )
+            .post({
                 let parent_requests = Arc::clone(&parent_requests);
                 let review_requests = Arc::clone(&review_requests);
                 let compact_requests = Arc::clone(&compact_requests);
@@ -256,24 +274,42 @@ async fn guardians_retain_evidence_after_compaction_and_resume(
     });
     let (mcp_url, mcp_server) = start_mcp_server(/*sensitive_action*/ None).await?;
     let codex_home = TempDir::new()?;
-    let mock_config = MockResponsesConfig::new(&responses_url)
-        .with_model_provider("openai")
-        .with_provider_name("OpenAI")
-        .with_provider_config("requires_openai_auth = true\nsupports_websockets = false")
-        .with_root_config("approvals_reviewer = \"auto_review\"\nmodel_auto_compact_token_limit = 1000000")
-        .enable_feature(Feature::DefaultModeRequestUserInput)
-        .enable_feature(Feature::GuardianApproval)
-        .disable_feature(Feature::EnableRequestCompression)
-        .disable_feature(Feature::TokenBudget)
-        .with_extra_config(&format!(
-            "[mcp_servers.{TEST_SERVER_NAME}]\nurl = \"{mcp_url}/mcp\"\ndefault_tools_approval_mode = \"prompt\"\n\n[features.guardianv2]\nenabled = true\npersist_scores = true\nreuse_parent_compaction = {reuse_parent_compaction}\n\n[features.guardianv2.review_scope]\ncomputer_use_only = false"
-        ));
-    let mock_config = if independent {
-        mock_config.disable_feature(Feature::GuardianReuseParentCompaction)
-    } else {
-        mock_config
-    };
-    mock_config.write(codex_home.path())?;
+    let guardian_reuse_parent_compaction = !independent;
+    std::fs::write(
+        codex_home.path().join("config.toml"),
+        format!(
+            r#"
+model = "{MODEL}"
+model_provider = "openai"
+openai_base_url = "{responses_url}/v1"
+chatgpt_base_url = "{responses_url}"
+approval_policy = "never"
+approvals_reviewer = "auto_review"
+sandbox_mode = "read-only"
+cli_auth_credentials_store = "file"
+model_auto_compact_token_limit = 1000000
+
+[features]
+default_mode_request_user_input = true
+guardian_approval = true
+enable_request_compression = false
+token_budget = false
+guardian_reuse_parent_compaction = {guardian_reuse_parent_compaction}
+
+[mcp_servers.{TEST_SERVER_NAME}]
+url = "{mcp_url}/mcp"
+default_tools_approval_mode = "prompt"
+
+[features.guardianv2]
+enabled = true
+persist_scores = true
+reuse_parent_compaction = {reuse_parent_compaction}
+
+[features.guardianv2.review_scope]
+computer_use_only = false
+"#
+        ),
+    )?;
     let config = load_default_config_for_test(&codex_home).await;
     let models = [
         (MODEL, parent_hash),
@@ -299,7 +335,7 @@ async fn guardians_retain_evidence_after_compaction_and_resume(
     write_models_cache_with_models(codex_home.path(), models).await?;
     let mut app_server = TestAppServer::builder()
         .with_codex_home(codex_home.path())
-        .with_env_overrides(&[("OPENAI_API_KEY", None)])
+        .with_env_overrides(CLEARED_OPENAI_AUTH_ENV)
         .build_initialized_with_timeout(TIMEOUT)
         .await?;
     let thread = app_server
@@ -325,7 +361,7 @@ async fn guardians_retain_evidence_after_compaction_and_resume(
             app_server.shutdown_gracefully().await?;
             app_server = TestAppServer::builder()
                 .with_codex_home(codex_home.path())
-                .with_env_overrides(&[("OPENAI_API_KEY", None)])
+                .with_env_overrides(CLEARED_OPENAI_AUTH_ENV)
                 .build_initialized_with_timeout(TIMEOUT)
                 .await?;
             let id = app_server
