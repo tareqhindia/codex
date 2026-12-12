@@ -948,16 +948,15 @@ impl ThreadRequestProcessor {
             .await
             .map_err(|err| config_load_error(&err))?;
         owner.check()?;
-        let reloaded = self
-            .reload_thread_runtime(
-                request_id,
-                thread_id,
-                snapshot,
-                client_info.0,
-                client_info.1,
-                Some(registered),
-            )
-            .await?;
+        let reloaded = Box::pin(self.reload_thread_runtime(
+            request_id,
+            thread_id,
+            snapshot,
+            client_info.0,
+            client_info.1,
+            Some(registered),
+        ))
+        .await?;
         let config = reloaded.thread.config().await;
         let (requirements, policy) = self
             .config_manager
@@ -3090,16 +3089,15 @@ impl ThreadRequestProcessor {
             response_history,
             resume_source_thread,
             rollout_path,
-        } = self
-            .reload_thread_runtime(
-                request_id,
-                thread_id,
-                runtime_snapshot,
-                app_server_client_name,
-                app_server_client_version,
-                /*registered*/ None,
-            )
-            .await?;
+        } = Box::pin(self.reload_thread_runtime(
+            request_id,
+            thread_id,
+            runtime_snapshot,
+            app_server_client_name,
+            app_server_client_version,
+            /*registered*/ None,
+        ))
+        .await?;
         // Revert can drop a session-only override. Refresh subscribers before they
         // see thread/reverted and send their cached settings back on the next turn.
         self.send_reloaded_thread_settings(thread_id, &codex_thread)
@@ -3188,26 +3186,25 @@ impl ThreadRequestProcessor {
         let response_history = thread_history.clone();
         let staging = registered.is_some();
         let trace = self.request_trace_context(request_id).await;
+        // Keep both native startup futures off the RPC worker stack.
         let resumed = if staging {
-            self.thread_manager
-                .resume_thread_for_provider_replacement(
-                    config,
-                    thread_history,
-                    Arc::clone(&self.auth_manager),
-                    trace,
-                    client_mcp_extensions,
-                )
-                .await
+            Box::pin(self.thread_manager.resume_thread_for_provider_replacement(
+                config,
+                thread_history,
+                Arc::clone(&self.auth_manager),
+                trace,
+                client_mcp_extensions,
+            ))
+            .await
         } else {
-            self.thread_manager
-                .resume_thread_with_history(
-                    config,
-                    thread_history,
-                    Arc::clone(&self.auth_manager),
-                    trace,
-                    client_mcp_extensions,
-                )
-                .await
+            Box::pin(self.thread_manager.resume_thread_with_history(
+                config,
+                thread_history,
+                Arc::clone(&self.auth_manager),
+                trace,
+                client_mcp_extensions,
+            ))
+            .await
         };
         let NewThread {
             thread_id: resumed_thread_id,
