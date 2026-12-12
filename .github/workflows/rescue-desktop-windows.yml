@@ -45,8 +45,7 @@ jobs:
           path: |
             ${{ env.RESCUE_CARGO_CACHE_HOME }}/registry/cache
             ${{ env.RESCUE_CARGO_CACHE_HOME }}/registry/index
-            ${{ env.RESCUE_CARGO_CACHE_HOME }}/git/db
-          key: rescue-desktop-deps-68bee04c-rust1.99.1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('codex-rs/Cargo.lock') }}
+          key: rescue-desktop-registry-v1-68bee04c-rust1.99.1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('codex-rs/Cargo.lock') }}
       - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8
         with:
           targets: x86_64-pc-windows-msvc
@@ -113,7 +112,6 @@ jobs:
           path: |
             ${{ env.RESCUE_CARGO_CACHE_HOME }}/registry/cache
             ${{ env.RESCUE_CARGO_CACHE_HOME }}/registry/index
-            ${{ env.RESCUE_CARGO_CACHE_HOME }}/git/db
           key: ${{ steps.dependency-cache.outputs.cache-primary-key }}
       - name: Save intermediate Clippy compilation
         uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7
