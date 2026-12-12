@@ -948,16 +948,15 @@ impl ThreadRequestProcessor {
             .await
             .map_err(|err| config_load_error(&err))?;
         owner.check()?;
-        let reloaded = self
-            .reload_thread_runtime(
-                request_id,
-                thread_id,
-                snapshot,
-                client_info.0,
-                client_info.1,
-                Some(registered),
-            )
-            .await?;
+        let reloaded = Box::pin(self.reload_thread_runtime(
+            request_id,
+            thread_id,
+            snapshot,
+            client_info.0,
+            client_info.1,
+            Some(registered),
+        ))
+        .await?;
         let config = reloaded.thread.config().await;
         let (requirements, policy) = self
             .config_manager
@@ -3090,16 +3089,15 @@ impl ThreadRequestProcessor {
             response_history,
             resume_source_thread,
             rollout_path,
-        } = self
-            .reload_thread_runtime(
-                request_id,
-                thread_id,
-                runtime_snapshot,
-                app_server_client_name,
-                app_server_client_version,
-                /*registered*/ None,
-            )
-            .await?;
+        } = Box::pin(self.reload_thread_runtime(
+            request_id,
+            thread_id,
+            runtime_snapshot,
+            app_server_client_name,
+            app_server_client_version,
+            /*registered*/ None,
+        ))
+        .await?;
         // Revert can drop a session-only override. Refresh subscribers before they
         // see thread/reverted and send their cached settings back on the next turn.
         self.send_reloaded_thread_settings(thread_id, &codex_thread)
