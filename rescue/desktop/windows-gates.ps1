@@ -304,7 +304,7 @@ try {
         cargo clippy --locked -j $compileWorkers --all-targets --no-deps @lintPackages -- -D warnings *>&1 |
             Tee-Object -FilePath (Join-Path $receipts 'clippy.log')
         $listPath = Join-Path $receipts 'selected-tests.json'
-        cargo nextest list --locked -j $compileWorkers @packages -E $filter --message-format json | Set-Content -LiteralPath $listPath -Encoding utf8
+        cargo nextest list --locked --build-jobs $compileWorkers @packages -E $filter --message-format json | Set-Content -LiteralPath $listPath -Encoding utf8
         $selected = Get-Content -LiteralPath $listPath -Raw | ConvertFrom-Json -AsHashtable
         $names = @($selected['rust-suites'].Values | ForEach-Object {
             $_.testcases.GetEnumerator() | Where-Object { $_.Value.'filter-match'.status -eq 'matches' } |
@@ -334,7 +334,7 @@ try {
         Assert-WindowsX64Binary (Join-Path $env:CARGO_TARGET_DIR "$target/debug/codex-code-mode-host.exe")
         $testWorkers = Measure-Workers TestRun
         try {
-            cargo nextest run --locked -j $compileWorkers --test-threads $testWorkers --no-fail-fast --success-output immediate @packages -E $filter *>&1 |
+            cargo nextest run --locked --build-jobs $compileWorkers --test-threads $testWorkers --no-fail-fast --success-output immediate @packages -E $filter *>&1 |
                 Tee-Object -FilePath (Join-Path $receipts 'nextest.log')
         } finally {
             $junit = Join-Path $env:CARGO_TARGET_DIR 'nextest/default/junit.xml'
