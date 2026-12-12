@@ -129,6 +129,10 @@ jobs:
             ${{ env.CARGO_TARGET_DIR }}/debug/build
             ${{ env.CARGO_TARGET_DIR }}/debug/deps
           key: ${{ steps.compile-cache-key.outputs.key }}-clippy-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Check generated config schema independently
+        id: schema
+        if: ${{ !cancelled() && (steps.clippy.outcome == 'success' || steps.clippy.outcome == 'failure') }}
+        run: ./rescue/desktop/windows-gates.ps1 Schema
       - name: Run affected native and rescue suites
         id: tests
         if: ${{ !cancelled() && (steps.clippy.outcome == 'success' || steps.clippy.outcome == 'failure') }}

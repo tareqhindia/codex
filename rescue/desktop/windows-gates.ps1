@@ -1,7 +1,7 @@
 #requires -Version 7.0
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Prepare','Lint','Test','Build','Finish','Sample','TestCapacity','ReleaseCapacity','CacheKey','CacheSize')][string]$Phase,
+    [Parameter(Mandatory)][ValidateSet('Prepare','Lint','Test','Build','Finish','Sample','TestCapacity','ReleaseCapacity','CacheKey','CacheSize','Schema')][string]$Phase,
     [string]$Receipts,
     [string]$BuildRoot,
     [ValidateSet('Clippy','Test','Release')][string]$CacheStage = 'Test'
@@ -315,6 +315,14 @@ try {
         }
         return
     }
+    if ($Phase -eq 'Schema') {
+        Assert-VolumeRoom $env:CARGO_TARGET_DIR 28GB
+        $compileWorkers = Measure-Workers Validation
+        cargo run --locked -j $compileWorkers -p codex-config-schema --bin codex-write-config-schema *>&1 |
+            Tee-Object -FilePath (Join-Path $receipts 'config-schema.log')
+        Assert-CleanTree
+        return
+    }
     if ($Phase -eq 'Test') {
         Assert-VolumeRoom $env:CARGO_TARGET_DIR 28GB
         $compileWorkers = Measure-Workers Validation
@@ -353,6 +361,9 @@ try {
             'suite::v2::guardian_v2::history::'
             'stream_error_allows_next_turn'
             'stream_no_completed'
+            'response_item_rollout_line_preserves_shape'
+            'response_item_envelope_ignores_unknown_harness_metadata_fields'
+            'response_item_replacement_history_accepts_legacy_shape'
         )
         $filter = ($gates | ForEach-Object { "test($_)" }) -join ' | '
         $listPath = Join-Path $receipts 'selected-tests.json'
@@ -397,6 +408,14 @@ try {
         }
         cargo build --locked -j $compileWorkers --target $target -p codex-code-mode-host --bin codex-code-mode-host
         Assert-WindowsX64Binary (Join-Path $env:CARGO_TARGET_DIR "$target/debug/codex-code-mode-host.exe")
+        cargo build --locked -j $compileWorkers --target $target -p codex-rmcp-client --bin test_stdio_server
+        $stdioServer = Join-Path $env:CARGO_TARGET_DIR "$target/debug/test_stdio_server.exe"
+        Assert-WindowsX64Binary $stdioServer
+        Write-Receipt (Join-Path $receipts 'stdio-test-helper.json') @{
+            path = $stdioServer
+            bytes = (Get-Item -LiteralPath $stdioServer).Length
+            sha256 = (Get-FileHash -LiteralPath $stdioServer -Algorithm SHA256).Hash
+        }
         $testWorkers = Measure-Workers TestRun
         try {
             cargo nextest run --locked --build-jobs $compileWorkers --test-threads $testWorkers --no-fail-fast --success-output immediate @packages -E $filter *>&1 |
@@ -410,7 +429,6 @@ try {
         if (Select-String -LiteralPath (Join-Path $receipts 'nextest.log') -SimpleMatch 'skipping cloud-managed subprocess' -Quiet) {
             throw 'A managed policy subprocess test skipped its required body.'
         }
-        cargo run --locked -j $compileWorkers -p codex-config-schema --bin codex-write-config-schema
         Assert-CleanTree
         return
     }
