@@ -137,6 +137,8 @@ async fn resumed_thread_does_not_wait_for_guardian_websocket_warmup() -> Result<
     );
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&responses_url)
+        .with_model_provider("openai")
+        .with_provider_name("OpenAI")
         .with_provider_config("supports_websockets = false")
         .with_root_config("approvals_reviewer = \"auto_review\"")
         .with_extra_config("[features.guardianv2]\nenabled = true")
@@ -151,7 +153,7 @@ async fn resumed_thread_does_not_wait_for_guardian_websocket_warmup() -> Result<
         "2025-01-05T12-00-00",
         "2025-01-05T12:00:00Z",
         USER_CONTEXT,
-        Some("mock_provider"),
+        Some("openai"),
         /*git_info*/ None,
     )?;
     let mut app_server = TestAppServer::builder()
