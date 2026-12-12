@@ -125,3 +125,9 @@ slow-timeout = { period = "45s", terminate-after = 2 }
 filter = 'test(turn_guard_) | test(provider_selection_)'
 slow-timeout = { period = "60s", terminate-after = 10 }
 retries = 0
+
+[[profile.default.overrides]]
+# This stress case serializes a large retained history across three compact
+# requests; run it without competing tests while keeping the existing timeout.
+filter = 'package(codex-core) & test(local_compaction_retries_preserve_instructions_and_tool_metadata)'
+threads-required = "num-test-threads"
