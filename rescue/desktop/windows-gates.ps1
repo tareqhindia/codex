@@ -202,7 +202,8 @@ if ($Phase -eq 'Prepare') {
         desktopPackage = '26.1209.2770.0'
         compilerJobs = 'Measured per workload'
         nativeNextestGroups = 'default'
-        releaseLane = $env:GITHUB_REF.EndsWith('-release')
+        releaseLane = $true
+        releaseCondition = 'all_required_gates_pass_in_this_run'
     }
     $arguments = @('-NoProfile','-File',('"' + $PSCommandPath + '"'),'Sample',
         '-Receipts',('"' + $receipts + '"'),'-BuildRoot',('"' + $root + '"'))
@@ -463,7 +464,11 @@ try {
         return
     }
 
-    if (-not $env:GITHUB_REF.EndsWith('-release')) { throw 'The Release lane requires a dedicated release ref.' }
+    if ($env:RESCUE_DESKTOP_CLIPPY_OUTCOME -cne 'success' -or
+        $env:RESCUE_DESKTOP_SCHEMA_OUTCOME -cne 'success' -or
+        $env:RESCUE_DESKTOP_TESTS_OUTCOME -cne 'success') {
+        throw 'The Release build requires successful Clippy, Schema, and tests from this run.'
+    }
     $binaries = @('codex','codex-app-server','codex-code-mode-host',
         'codex-command-runner','codex-windows-sandbox-setup','codex-windows-sandbox-service')
     $buildArgs = @()
@@ -503,7 +508,7 @@ try {
     }
     $smokeDirectory = Join-Path $env:TEMP 'desktop-native-smoke'
     try {
-        py -3.12 -B (Join-Path $PSScriptRoot 'desktop-native-smoke.py') --codex (Join-Path $release 'codex.exe') --sha256 $identities['codex.exe'].sha256 --output-dir $smokeDirectory
+        py -3.12 -B (Join-Path $PSScriptRoot 'desktop-native-smoke.py') --codex (Join-Path $release 'codex.exe') --sha256 $identities['codex.exe'].sha256 --output-dir $smokeDirectory --desktop-client-version '26.1209.2770.0'
     } finally {
         $smokeReceipt = Join-Path $smokeDirectory 'receipt.json'
         if (Test-Path -LiteralPath $smokeReceipt -PathType Leaf) {

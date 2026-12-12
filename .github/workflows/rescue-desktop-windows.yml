@@ -156,13 +156,13 @@ jobs:
             ${{ env.CARGO_TARGET_DIR }}/debug/deps
           key: ${{ steps.compile-cache-key.outputs.key }}-test-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Verify capacity before Release cache restore
-        if: success() && endsWith(github.ref_name, '-release')
+        if: success() && steps.clippy.outcome == 'success' && steps.schema.outcome == 'success' && steps.tests.outcome == 'success'
         run: ./rescue/desktop/windows-gates.ps1 ReleaseCapacity
       - uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7
         continue-on-error: true
         timeout-minutes: 15
         id: release-cache
-        if: success() && endsWith(github.ref_name, '-release') && steps.compile-cache-key.outputs.key != ''
+        if: success() && steps.clippy.outcome == 'success' && steps.schema.outcome == 'success' && steps.tests.outcome == 'success' && steps.compile-cache-key.outputs.key != ''
         with:
           path: |
             ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/.fingerprint
@@ -173,18 +173,25 @@ jobs:
             ${{ env.CARGO_TARGET_DIR }}/release/deps
           key: ${{ steps.compile-cache-key.outputs.key }}-release-${{ github.sha }}
       - name: Build and verify the native candidate
-        if: success() && endsWith(github.ref_name, '-release')
+        id: native-candidate
+        env:
+          RESCUE_DESKTOP_CLIPPY_OUTCOME: ${{ steps.clippy.outcome }}
+          RESCUE_DESKTOP_SCHEMA_OUTCOME: ${{ steps.schema.outcome }}
+          RESCUE_DESKTOP_TESTS_OUTCOME: ${{ steps.tests.outcome }}
+        if: success() && steps.clippy.outcome == 'success' && steps.schema.outcome == 'success' && steps.tests.outcome == 'success'
         run: ./rescue/desktop/windows-gates.ps1 Build
       - name: Bound compiled Release cache
         id: release-cache-size
         continue-on-error: true
         timeout-minutes: 3
-        if: success() && endsWith(github.ref_name, '-release') && steps.compile-cache-key.outputs.key != ''
+        if: success() && steps.clippy.outcome == 'success' && steps.schema.outcome == 'success' && steps.tests.outcome == 'success' && steps.compile-cache-key.outputs.key != ''
         run: ./rescue/desktop/windows-gates.ps1 CacheSize -CacheStage Release
       - name: End resource collection
+        id: finish
         if: always()
         run: ./rescue/desktop/windows-gates.ps1 Finish
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        id: evidence
         if: always() && env.RESCUE_DESKTOP_RECEIPTS != ''
         with:
           name: desktop-evidence-${{ github.run_id }}-${{ github.run_attempt }}
@@ -192,7 +199,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
-        if: success() && endsWith(github.ref_name, '-release')
+        if: success() && steps.clippy.outcome == 'success' && steps.schema.outcome == 'success' && steps.tests.outcome == 'success' && steps.native-candidate.outcome == 'success' && steps.finish.outcome == 'success' && steps.evidence.outcome == 'success'
         with:
           name: desktop-candidate-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.RESCUE_DESKTOP_BUNDLE }}
@@ -201,7 +208,7 @@ jobs:
       - uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7
         continue-on-error: true
         timeout-minutes: 10
-        if: success() && endsWith(github.ref_name, '-release') && steps.release-cache.outputs.cache-hit != 'true' && steps.release-cache-size.outputs.compiled == 'yes'
+        if: success() && steps.clippy.outcome == 'success' && steps.schema.outcome == 'success' && steps.tests.outcome == 'success' && steps.release-cache.outputs.cache-hit != 'true' && steps.release-cache-size.outputs.compiled == 'yes'
         with:
           path: |
             ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/.fingerprint
