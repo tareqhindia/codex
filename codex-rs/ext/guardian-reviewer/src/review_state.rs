@@ -109,10 +109,7 @@ impl GuardianReviewState {
         let initial_history = history.map(|history| history.initial_history).or_else(|| {
             parent_compaction.cloned().map(|item| {
                 let mut envelope = ResponseItemEnvelope::new(item);
-                envelope
-                    .metadata
-                    .get_or_insert_default()
-                    .retain_in_children = Some(true);
+                envelope.metadata.get_or_insert_default().retain_in_children = Some(true);
                 InitialHistory::Forked(vec![RolloutItem::ResponseItem(envelope)])
             })
         });
