@@ -268,14 +268,25 @@ try {
         "compiled=$save" >> $env:GITHUB_OUTPUT
         $sizes = @{ compiled = @{ bytes = $bytes; capBytes = $cap; save = $save } }
         if ($CacheStage -eq 'Clippy') {
-            $dependencyPaths = @('registry/cache', 'registry/index', 'git/db') | ForEach-Object {
+            $dependencyPaths = @('registry/cache', 'registry/index') | ForEach-Object {
                 Join-Path $env:RESCUE_CARGO_CACHE_HOME $_
             }
             $dependencyBytes = Get-CacheBytes $dependencyPaths
             $dependencyCap = 2GB
             $dependencySave = if ($dependencyBytes -gt 0 -and $dependencyBytes -le $dependencyCap) { 'yes' } else { 'no' }
             "dependencies=$dependencySave" >> $env:GITHUB_OUTPUT
-            $sizes.dependencies = @{ bytes = $dependencyBytes; capBytes = $dependencyCap; save = $dependencySave }
+            $components = [ordered]@{}
+            foreach ($component in @('registry/cache', 'registry/index', 'git/db')) {
+                $components[$component] = Get-CacheBytes @((Join-Path $env:RESCUE_CARGO_CACHE_HOME $component))
+            }
+            $sizes.dependencies = @{
+                bytes = $dependencyBytes
+                capBytes = $dependencyCap
+                save = $dependencySave
+                selected = @('registry/cache', 'registry/index')
+                excluded = @('git/db')
+                componentBytes = $components
+            }
         }
         Write-Receipt (Join-Path $receipts "compiled-cache-sizes-$CacheStage.json") $sizes
         return
