@@ -354,10 +354,8 @@ impl CatalogRequestProcessor {
         // A named catalog must not replace the default provider's disk cache.
         let manager = self.thread_manager.temporary_models_manager_for_config(
             &config,
-            &codex_models_manager::manager::ModelCatalogSettings {
-                responses_provider_catalog: provider_id != OPENAI_PROVIDER_ID,
-                ..Default::default()
-            },
+            &codex_models_manager::manager::ModelCatalogSettings::default()
+                .with_responses_provider_catalog(provider_id != OPENAI_PROVIDER_ID),
         );
         Ok((config, manager))
     }

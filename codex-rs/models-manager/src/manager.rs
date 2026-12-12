@@ -422,6 +422,11 @@ impl ModelCatalogSettings {
         }
     }
 
+    pub fn with_responses_provider_catalog(mut self, enabled: bool) -> Self {
+        self.responses_provider_catalog = enabled;
+        self
+    }
+
     pub fn without_cache(mut self) -> Self {
         self.cache = None;
         self
