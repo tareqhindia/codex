@@ -5438,6 +5438,29 @@ impl Session {
                 latest_token_usage_record: state.latest_token_usage_record.clone(),
                 resume_metadata: Some(resume_metadata),
             };
+            if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
+                let replacement_checkpoint_tag = compacted_item
+                    .replacement_history
+                    .as_ref()
+                    .and_then(|items| {
+                        items.iter().find_map(|envelope| match &envelope.item {
+                            codex_protocol::models::ResponseItem::Compaction { id, .. }
+                            | codex_protocol::models::ResponseItem::ContextCompaction {
+                                id, ..
+                            } => id
+                                .as_deref()
+                                .map(crate::guardian::guardian_checkpoint_diagnostic_tag),
+                            _ => None,
+                        })
+                    });
+                tracing::warn!(
+                    target: "codex_guardian_checkpoint_diagnostic",
+                    stage = "compaction_checkpoint_captured",
+                    checkpoint_present = replacement_checkpoint_tag.is_some(),
+                    checkpoint_tag = ?replacement_checkpoint_tag,
+                    replacement_history_present = compacted_item.replacement_history.is_some(),
+                );
+            }
             (compacted_item, world_state_baseline, started_item)
         };
 
@@ -5464,7 +5487,33 @@ impl Session {
             // The frozen turn context must not override current settings in persisted metadata.
             RolloutItem::EventMsg(thread_settings::applied_event(self).await),
         ];
-        self.persist_rollout_items(&rollout_items).await;
+        let persisted = self.persist_rollout_items(&rollout_items).await;
+        if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
+            let checkpoint_tag = rollout_items.iter().find_map(|item| match item {
+                RolloutItem::Compacted(compacted) => compacted
+                    .replacement_history
+                    .as_ref()
+                    .and_then(|items| {
+                        items.iter().find_map(|envelope| match &envelope.item {
+                            codex_protocol::models::ResponseItem::Compaction { id, .. }
+                            | codex_protocol::models::ResponseItem::ContextCompaction {
+                                id, ..
+                            } => id
+                                .as_deref()
+                                .map(crate::guardian::guardian_checkpoint_diagnostic_tag),
+                            _ => None,
+                        })
+                    }),
+                _ => None,
+            });
+            tracing::warn!(
+                target: "codex_guardian_checkpoint_diagnostic",
+                stage = "compaction_checkpoint_persisted",
+                checkpoint_tag = ?checkpoint_tag,
+                live_thread_present = self.live_thread().is_some(),
+                rollout_write_reported_success = persisted,
+            );
+        }
         {
             let mut state = self.state.lock().await;
             state.queue_pending_session_start_source(codex_hooks::SessionStartSource::Compact);

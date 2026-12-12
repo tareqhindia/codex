@@ -41,6 +41,12 @@ use core_test_support::responses;
 use core_test_support::skip_if_no_network;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
+
+fn checkpoint_diagnostic_tag(id: &str) -> u64 {
+    id.bytes().fold(0xcbf29ce484222325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    })
+}
 use serde_json::json;
 use tempfile::TempDir;
 use test_case::test_case;
@@ -198,6 +204,13 @@ async fn guardians_retain_evidence_after_compaction_and_resume(
                                 .iter()
                                 .any(|item| item["type"] == "compaction_trigger")
                         }) {
+                            if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
+                                eprintln!(
+                                    "GUARDIAN_CHECKPOINT_PROBE stage=mock_compaction_response checkpoint_tag={} item_kind=compaction checkpoint_present={}",
+                                    checkpoint_diagnostic_tag("cmp_repository"),
+                                    checkpoint["encrypted_content"].as_str().is_some_and(|value| !value.is_empty())
+                                );
+                            }
                             compact_requests
                                 .lock()
                                 .expect("request log lock")
@@ -213,6 +226,16 @@ async fn guardians_retain_evidence_after_compaction_and_resume(
                         } else if request["model"] == "gpt-5.6-luna" {
                             luna_response(&classifier, request).await
                         } else if request["client_metadata"]["x-openai-subagent"] == "guardian" {
+                            if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
+                                let checkpoint_in_request = request["input"]
+                                    .as_array()
+                                    .is_some_and(|input| input.contains(&checkpoint));
+                                eprintln!(
+                                    "GUARDIAN_CHECKPOINT_PROBE stage=final_http_request checkpoint_tag={} item_kind=compaction checkpoint_present={checkpoint_in_request} previous_response_id_present={}",
+                                    checkpoint_diagnostic_tag("cmp_repository"),
+                                    request.get("previous_response_id").is_some()
+                                );
+                            }
                             review_requests
                                 .lock()
                                 .expect("request log lock")
@@ -747,6 +770,27 @@ computer_use_only = false
         .lines()
         .map(codex_rollout::parse_rollout_line)
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
+        let persisted_checkpoint = items.iter().any(|line| match &line.item {
+            RolloutItem::Compacted(compacted) => compacted
+                .replacement_history
+                .as_ref()
+                .is_some_and(|history| {
+                    history.iter().any(|envelope| {
+                        matches!(
+                            &envelope.item,
+                            codex_protocol::models::ResponseItem::Compaction { id, .. }
+                                if id.as_deref() == Some("cmp_repository")
+                        )
+                    })
+                }),
+            _ => false,
+        });
+        eprintln!(
+            "GUARDIAN_CHECKPOINT_PROBE stage=durable_rollout_readback checkpoint_tag={} checkpoint_present={persisted_checkpoint}",
+            checkpoint_diagnostic_tag("cmp_repository")
+        );
+    }
     assert_eq!(
         items
             .iter()

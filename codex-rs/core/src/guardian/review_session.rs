@@ -523,6 +523,20 @@ async fn run_review_on_session(
                     reviewer_history.annotated_items(),
                 ))
                 .is_some_and(|(parent, loaded)| parent == loaded.item);
+            if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
+                tracing::warn!(
+                    target: "codex_guardian_checkpoint_diagnostic",
+                    stage = "loaded_parent_checkpoint",
+                    parent_checkpoint_present = policy
+                        .parent_compaction(params.parent_history.annotated_items())?
+                        .is_some(),
+                    checkpoint_tag = ?policy
+                        .parent_compaction(params.parent_history.annotated_items())?
+                        .and_then(|item| item.id())
+                        .map(crate::guardian::guardian_checkpoint_diagnostic_tag),
+                    checkpoint_matches_reviewer_history = loaded_parent_checkpoint,
+                );
+            }
             // Keep the action-time snapshot: a later parent compaction must not
             // replace evidence with a checkpoint this reviewer never received.
             let (history, transcript_source) = if loaded_parent_checkpoint {
@@ -553,6 +567,22 @@ async fn run_review_on_session(
                 last_admitted_node_repl_response_sequence,
             )
             .await?;
+            if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
+                tracing::warn!(
+                    target: "codex_guardian_checkpoint_diagnostic",
+                    stage = "guardian_prompt_items",
+                    transcript_source = if loaded_parent_checkpoint {
+                        "loaded_parent_checkpoint"
+                    } else {
+                        "retained_parent_history"
+                    },
+                    checkpoint_tag = ?policy
+                        .parent_compaction(params.parent_history.annotated_items())?
+                        .and_then(|item| item.id())
+                        .map(crate::guardian::guardian_checkpoint_diagnostic_tag),
+                    checkpoint_matches_reviewer_history = loaded_parent_checkpoint,
+                );
+            }
 
             let items = match prompt_items.context.clone().into_user_inputs() {
                 Ok(items) => items,

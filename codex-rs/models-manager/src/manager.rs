@@ -950,6 +950,13 @@ impl OpenAiModelsManager {
                     .await
             }
             CatalogLoadMode::Refresh(RefreshStrategy::Online) => {
+                if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
+                    tracing::warn!(
+                        target: "codex_guardian_checkpoint_diagnostic",
+                        stage = "model_catalog_online_refresh",
+                        cache_bypassed = true,
+                    );
+                }
                 self.fetch_and_update_models(http_client_factory, mode)
                     .await
             }
@@ -994,6 +1001,18 @@ impl OpenAiModelsManager {
                     CodexErrorDetails::RefreshTokenFailed(_)
                         | CodexErrorDetails::GatewayLoginRequired(_)
                 );
+                if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
+                    tracing::warn!(
+                        target: "codex_guardian_checkpoint_diagnostic",
+                        stage = "model_catalog_fetch_failed",
+                        http_status = error.http_status_code_value(),
+                        responses_catalog = false,
+                        provider_catalog = is_provider_catalog,
+                        explicit_access_denial = access_denied || credentials_rejected,
+                        prior_snapshot_preserved = !(is_provider_catalog
+                            && (access_denied || credentials_rejected)),
+                    );
+                }
 
                 if is_provider_catalog && (access_denied || credentials_rejected) {
                     {
@@ -1174,7 +1193,17 @@ impl OpenAiModelsManager {
 
     /// Attempt to satisfy the refresh from the cache when it matches the provider and TTL.
     async fn try_load_cache(&self, mode: CatalogLoadMode) -> Option<Resolution> {
-        let cache = self.settings.cache.as_ref()?;
+        let Some(cache) = self.settings.cache.as_ref() else {
+            if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
+                tracing::warn!(
+                    target: "codex_guardian_checkpoint_diagnostic",
+                    stage = "model_catalog_cache_lookup",
+                    cache_configured = false,
+                    cache_hit = false,
+                );
+            }
+            return None;
+        };
         let _timer =
             codex_otel::start_global_timer("codex.remote_models.load_cache.duration_ms", &[]);
         let client_version = crate::client_version_to_whole();
@@ -1186,6 +1215,15 @@ impl OpenAiModelsManager {
             if current.entry.fetched_at == DateTime::<Utc>::MIN_UTC
                 && current.entry.identity.as_ref() == Some(&identity)
             {
+                if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
+                    tracing::warn!(
+                        target: "codex_guardian_checkpoint_diagnostic",
+                        stage = "model_catalog_cache_lookup",
+                        cache_configured = true,
+                        cache_hit = false,
+                        blocked_by_access_rejection = true,
+                    );
+                }
                 return None;
             }
         }
@@ -1193,10 +1231,28 @@ impl OpenAiModelsManager {
             Ok(Some(cache_entry)) => cache_entry,
             Ok(None) => {
                 info!("models cache: no usable cache entry");
+                if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
+                    tracing::warn!(
+                        target: "codex_guardian_checkpoint_diagnostic",
+                        stage = "model_catalog_cache_lookup",
+                        cache_configured = true,
+                        cache_hit = false,
+                        cache_entry_available = false,
+                    );
+                }
                 return None;
             }
             Err(err) => {
                 error!("failed to load models cache: {err}");
+                if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
+                    tracing::warn!(
+                        target: "codex_guardian_checkpoint_diagnostic",
+                        stage = "model_catalog_cache_lookup",
+                        cache_configured = true,
+                        cache_hit = false,
+                        cache_load_error = true,
+                    );
+                }
                 return None;
             }
         };
@@ -1209,20 +1265,55 @@ impl OpenAiModelsManager {
                 cached_version = ?cache_entry.client_version,
                 "models cache: cache version mismatch"
             );
+            if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
+                tracing::warn!(
+                    target: "codex_guardian_checkpoint_diagnostic",
+                    stage = "model_catalog_cache_lookup",
+                    cache_configured = true,
+                    cache_hit = false,
+                    cache_entry_available = true,
+                    version_matches = false,
+                );
+            }
             return None;
         }
-        if cache_entry.identity.as_ref() != Some(&identity)
-            || self.endpoint_client.identity().as_ref() != Some(&identity)
-        {
+        let cached_identity_matches = cache_entry.identity.as_ref() == Some(&identity);
+        let endpoint_identity_matches = self.endpoint_client.identity().as_ref() == Some(&identity);
+        if !cached_identity_matches || !endpoint_identity_matches {
             info!("models cache: provider or auth identity mismatch");
+            if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
+                tracing::warn!(
+                    target: "codex_guardian_checkpoint_diagnostic",
+                    stage = "model_catalog_cache_lookup",
+                    cache_configured = true,
+                    cache_hit = false,
+                    cache_entry_available = true,
+                    version_matches = true,
+                    cached_identity_matches,
+                    endpoint_identity_matches,
+                );
+            }
             return None;
         }
         let mut current = self.remote_models.write().await;
         if mode == CatalogLoadMode::Initialize && self.catalog_is_initialized(&current) {
             return Some(Resolution::Snapshot);
         }
-        self.apply_remote_models(&mut current, cache_entry, mode)
-            .then_some(Resolution::Cached(layer, current.generation))
+        let applied = self.apply_remote_models(&mut current, cache_entry, mode);
+        if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
+            tracing::warn!(
+                target: "codex_guardian_checkpoint_diagnostic",
+                stage = "model_catalog_cache_lookup",
+                cache_configured = true,
+                cache_hit = applied,
+                cache_entry_available = true,
+                version_matches = true,
+                cached_identity_matches = true,
+                endpoint_identity_matches = true,
+                metadata_count = current.entry.models.len(),
+            );
+        }
+        applied.then_some(Resolution::Cached(layer, current.generation))
     }
 }
 

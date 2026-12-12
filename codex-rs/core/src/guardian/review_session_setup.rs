@@ -54,6 +54,18 @@ impl PreparedGuardianContext {
             None
         };
         let parent_compaction = context_policy.parent_compaction(history.annotated_items())?;
+        if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
+            tracing::warn!(
+                target: "codex_guardian_checkpoint_diagnostic",
+                stage = "parent_checkpoint_selected",
+                checkpoint_present = parent_compaction.is_some(),
+                checkpoint_tag = ?parent_compaction
+                    .as_ref()
+                    .and_then(|item| item.id())
+                    .map(crate::guardian::guardian_checkpoint_diagnostic_tag),
+                context_mode = context_mode.as_str(),
+            );
+        }
         let mut instructions = parent.inherited_instructions().await;
         context.capture_project_instructions(&parent).await;
         instructions.project_snapshot = context.project_instructions.clone();
@@ -125,12 +137,53 @@ impl PreparedGuardianContext {
         kind: GuardianReviewSessionKind,
         snapshot: Option<GuardianReviewForkSnapshot>,
     ) -> (crate::StartThreadOptions, GuardianReviewState) {
+        let selected_mode = match &kind {
+            GuardianReviewSessionKind::TrunkNew => "trunk_new",
+            GuardianReviewSessionKind::TrunkReused => "trunk_reused",
+            GuardianReviewSessionKind::EphemeralForked => "ephemeral_forked",
+        };
         let (state, initial_history) = GuardianReviewState::for_session(
             kind,
             snapshot,
             self.reviewer_selection,
             self.parent_compaction.as_ref(),
         );
+        if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
+            let initial_history_contains_checkpoint = initial_history.as_ref().is_some_and(|history| {
+                let InitialHistory::Forked(items) = history else {
+                    return false;
+                };
+                items.iter().any(|item| match item {
+                    codex_history::RolloutItem::ResponseItem(envelope) => self
+                        .parent_compaction
+                        .as_ref()
+                        .is_some_and(|parent| &envelope.item == parent),
+                    codex_history::RolloutItem::Compacted(compacted) => compacted
+                        .replacement_history
+                        .as_ref()
+                        .is_some_and(|items| {
+                            items.iter().any(|envelope| {
+                                self.parent_compaction
+                                    .as_ref()
+                                    .is_some_and(|parent| &envelope.item == parent)
+                            })
+                        }),
+                    _ => false,
+                })
+            });
+            tracing::warn!(
+                target: "codex_guardian_checkpoint_diagnostic",
+                stage = "reviewer_initial_history",
+                checkpoint_present = self.parent_compaction.is_some(),
+                checkpoint_tag = ?self
+                    .parent_compaction
+                    .as_ref()
+                    .and_then(|item| item.id())
+                    .map(crate::guardian::guardian_checkpoint_diagnostic_tag),
+                initial_history_contains_checkpoint,
+                selected_mode,
+            );
+        }
         let mut config = self.config.clone();
         if self.inference.is_none() {
             config.model_provider.supports_websockets &= self
@@ -234,13 +287,28 @@ impl PreparedGuardianContext {
         {
             let history = session.clone_history().await;
             state.transcript_history_version = history.history_version();
-            state.fresh_parent_checkpoint &= self
+            let checkpoint_matches_after_bind = self
                 .parent_compaction
                 .as_ref()
                 .zip(codex_history::CompactionCheckpoint::latest(
                     history.annotated_items(),
                 ))
                 .is_some_and(|(parent, loaded)| parent == loaded.item);
+            if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
+                tracing::warn!(
+                    target: "codex_guardian_checkpoint_diagnostic",
+                    stage = "reviewer_history_after_bind",
+                    parent_checkpoint_present = self.parent_compaction.is_some(),
+                    checkpoint_tag = ?self
+                        .parent_compaction
+                        .as_ref()
+                        .and_then(|item| item.id())
+                        .map(crate::guardian::guardian_checkpoint_diagnostic_tag),
+                    checkpoint_matches_after_bind,
+                    fresh_parent_checkpoint = state.fresh_parent_checkpoint,
+                );
+            }
+            state.fresh_parent_checkpoint &= checkpoint_matches_after_bind;
         }
         let context = GuardianReviewSessionReuseKey {
             user_instructions: inherited.user,

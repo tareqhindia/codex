@@ -150,6 +150,13 @@ pub(crate) async fn resolve_review_model(
     {
         // The session retains the task through waiter cancellation. Dropping the
         // session aborts unfinished work; a failed fetch still completes the attempt.
+        if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
+            tracing::warn!(
+                target: "codex_guardian_checkpoint_diagnostic",
+                stage = "model_catalog_online_refresh_requested",
+                source = "guardian_reviewer_config",
+            );
+        }
         let refresh = session.services.session_extension_data.get_or_init(|| {
             let manager = Arc::clone(&session.services.models_manager);
             let http_client_factory = turn.config.http_client_factory();
@@ -185,6 +192,25 @@ async fn resolve_review_model_from_catalog(
         turn.provider.approval_review_preferred_model(),
     )
     .await;
+    if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
+        let reviewer_comp_hash_present = model_info
+            .as_ref()
+            .map_or(context.model_info.comp_hash.is_some(), |selected| {
+                selected.comp_hash.is_some()
+            });
+        let reviewer_comp_hash_matches_parent = model_info.as_ref().map_or(true, |selected| {
+            selected.comp_hash == context.model_info.comp_hash
+        });
+        tracing::warn!(
+            target: "codex_guardian_checkpoint_diagnostic",
+            stage = "guardian_reviewer_model_metadata_selected",
+            fixture_sha256 = "109f99926ececd3aa61bf0d4637dfb374b6783192d29b3731bd01f82e63f5e87",
+            catalog_metadata_selected = model_info.is_some(),
+            reviewer_comp_hash_present,
+            reviewer_comp_hash_matches_parent,
+            reviewer_model_overridden = review_model.model_overridden,
+        );
+    }
     (
         review_model,
         model_info.map_or_else(|| Arc::clone(&context.model_info), Arc::new),

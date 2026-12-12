@@ -90,6 +90,13 @@ const GUARDIAN_MAX_TOOL_ENTRY_TOKENS: usize = {
 pub(crate) const GUARDIAN_MAX_ROOT_MESSAGE_TOKENS: usize = 900;
 pub(crate) use codex_guardian_reviewer::GUARDIAN_MAX_NODE_REPL_TOOL_RESULT_TOKENS;
 
+// Stable, non-cryptographic tag for joining diagnostic events without logging item IDs.
+pub(crate) fn guardian_checkpoint_diagnostic_tag(id: &str) -> u64 {
+    id.bytes().fold(0xcbf29ce484222325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
 /// Evidence from the issuing MCP binding. The declaration is only for Responses replay.
 #[derive(Clone)]
 pub(crate) struct EncryptedMcpCall {

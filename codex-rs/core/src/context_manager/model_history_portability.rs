@@ -79,9 +79,40 @@ pub(super) fn project_opaque_items(
                 legacy_origin
                     .map(|origin| (origin.model_provider.as_str(), origin.model.as_deref()))
             });
-        if origin.is_some_and(|(provider, producer_model)| {
+        let keep_for_route = origin.is_some_and(|(provider, producer_model)| {
             provider == model_provider && (native_checkpoint || producer_model == Some(model))
-        }) {
+        });
+        if matches!(
+            envelope.item,
+            ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
+        )
+            && std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some()
+        {
+            let origin_matches_provider =
+                origin.is_some_and(|(provider, _)| provider == model_provider);
+            let producer_model_matches =
+                origin.is_some_and(|(_, producer_model)| producer_model == Some(model));
+            tracing::warn!(
+                target: "codex_guardian_checkpoint_diagnostic",
+                stage = "opaque_checkpoint_projection",
+                item_kind = if matches!(envelope.item, ResponseItem::Compaction { .. }) {
+                    "compaction"
+                } else {
+                    "context_compaction"
+                },
+                checkpoint_tag = ?envelope
+                    .item
+                    .id()
+                    .map(crate::guardian::guardian_checkpoint_diagnostic_tag),
+                origin_present = origin.is_some(),
+                origin_matches_provider,
+                producer_model_matches,
+                native_openai,
+                native_checkpoint,
+                kept = keep_for_route,
+            );
+        }
+        if keep_for_route {
             return true;
         }
         let keep_visible_item = match &envelope.item {

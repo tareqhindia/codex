@@ -47,6 +47,13 @@ fn spawn_with_interval(
             let Some(model_catalog) = model_catalog.upgrade() else {
                 break;
             };
+            if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
+                tracing::warn!(
+                    target: "codex_guardian_checkpoint_diagnostic",
+                    stage = "model_catalog_online_refresh_requested",
+                    source = "app_server_refresh_worker",
+                );
+            }
             if let Err(err) = CatalogLookupPurpose::Maintenance
                 .scope(model_catalog.list_models(RefreshStrategy::Online))
                 .await
