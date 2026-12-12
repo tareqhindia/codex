@@ -1,4 +1,5 @@
 use super::*;
+use pretty_assertions::assert_eq;
 
 fn responses_manager(
     cache: Arc<TestModelsCache>,

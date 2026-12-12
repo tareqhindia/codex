@@ -417,7 +417,7 @@ impl SharedConversationHistory {
                     envelope
                         .metadata
                         .as_ref()
-                        .and_then(|metadata| metadata.retained_source.as_ref()),
+                        .and_then(|metadata| metadata.retained_source.as_deref()),
                     envelope.metadata.as_ref(),
                 )
             })
@@ -827,7 +827,7 @@ impl ContextManager {
             if let Some(source) =
                 self.record_item_with_metadata(&envelope.item, envelope.metadata.as_ref(), policy)
             {
-                envelope.metadata.get_or_insert_default().retained_source = Some(source);
+                envelope.metadata.get_or_insert_default().retained_source = Some(Box::new(source));
             }
         }
     }
@@ -852,7 +852,7 @@ impl ContextManager {
         if let Some(source) = envelope
             .metadata
             .as_ref()
-            .and_then(|metadata| metadata.retained_source.as_ref())
+            .and_then(|metadata| metadata.retained_source.as_deref())
         {
             if captured.as_ref().is_some_and(|captured| {
                 captured.id == source.id && captured.complete == source.complete
@@ -860,7 +860,7 @@ impl ContextManager {
                 Arc::make_mut(&mut self.retained_context).restore_source_revision(source);
             }
         } else if let Some(source) = captured {
-            envelope.metadata.get_or_insert_default().retained_source = Some(source);
+            envelope.metadata.get_or_insert_default().retained_source = Some(Box::new(source));
         }
         self.user_message_revision = original_revision;
         std::mem::replace(&mut self.retained_context, original_context)
@@ -888,14 +888,15 @@ impl ContextManager {
         if let Some(source) = envelope
             .metadata
             .as_ref()
-            .and_then(|metadata| metadata.retained_source.as_ref())
+            .and_then(|metadata| metadata.retained_source.as_deref())
             && captured.as_ref().is_some_and(|captured| {
                 captured.id == source.id && captured.complete == source.complete
             })
             && Arc::make_mut(&mut self.retained_context).restore_source_revision(source)
             && let Some(recorded) = Arc::make_mut(&mut self.items).last_mut()
         {
-            recorded.metadata.get_or_insert_default().retained_source = Some(source.clone());
+            recorded.metadata.get_or_insert_default().retained_source =
+                Some(Box::new(source.clone()));
         }
     }
 
@@ -940,7 +941,8 @@ impl ContextManager {
             user_authorization::RetainedMessageSource::Original,
         );
         if let Some(source) = &source {
-            processed.metadata.get_or_insert_default().retained_source = Some(source.clone());
+            processed.metadata.get_or_insert_default().retained_source =
+                Some(Box::new(source.clone()));
         }
         if is_model_generated_item(&processed.item) {
             self.last_model_output_item_count = Some(self.items.len() + 1);

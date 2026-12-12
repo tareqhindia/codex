@@ -15,10 +15,10 @@ pub(crate) fn annotate_opaque_item(
     model: &str,
 ) {
     if has_opaque_payload(item) {
-        metadata.get_or_insert_default().opaque_model_origin = Some(ModelHistoryOrigin {
+        metadata.get_or_insert_default().opaque_model_origin = Some(Box::new(ModelHistoryOrigin {
             model_provider: model_provider.to_owned(),
             model: model.to_owned(),
-        });
+        }));
     }
 }
 
@@ -73,7 +73,7 @@ pub(super) fn project_opaque_items(
         let origin = envelope
             .metadata
             .as_ref()
-            .and_then(|metadata| metadata.opaque_model_origin.as_ref())
+            .and_then(|metadata| metadata.opaque_model_origin.as_deref())
             .map(|origin| (origin.model_provider.as_str(), Some(origin.model.as_str())))
             .or_else(|| {
                 legacy_origin
@@ -121,7 +121,7 @@ fn record_sidecar_provider<'a>(
     if let Some(origin) = envelope
         .metadata
         .as_ref()
-        .and_then(|metadata| metadata.opaque_model_origin.as_ref())
+        .and_then(|metadata| metadata.opaque_model_origin.as_deref())
     {
         record_unambiguous(provider, &origin.model_provider)?;
     }

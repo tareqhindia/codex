@@ -470,7 +470,7 @@ impl crate::SectionHistory for RetainedTranscript {
                 envelope
                     .metadata
                     .as_ref()
-                    .and_then(|metadata| metadata.retained_source.as_ref()),
+                    .and_then(|metadata| metadata.retained_source.as_deref()),
                 envelope.metadata.as_ref(),
             )
         }))
@@ -622,7 +622,7 @@ fn transcript_original_requires_complete_source_proof_and_survives_budgeting() {
         messages: vec![ResponseItemEnvelope {
             item,
             metadata: Some(codex_history::CodexHarnessMetadata {
-                retained_source: Some(source),
+                retained_source: Some(Box::new(source)),
                 ..Default::default()
             }),
         }],
@@ -753,7 +753,7 @@ fn transcript_original_requires_complete_source_proof_and_survives_budgeting() {
         ResponseItemEnvelope {
             item,
             metadata: Some(codex_history::CodexHarnessMetadata {
-                retained_source: Some(source),
+                retained_source: Some(Box::new(source)),
                 ..Default::default()
             }),
         },
@@ -786,7 +786,7 @@ fn transcript_original_requires_complete_source_proof_and_survives_budgeting() {
     history.messages.push(ResponseItemEnvelope {
         item,
         metadata: Some(codex_history::CodexHarnessMetadata {
-            retained_source: Some(source),
+            retained_source: Some(Box::new(source)),
             ..Default::default()
         }),
     });

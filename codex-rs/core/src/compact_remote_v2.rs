@@ -1501,7 +1501,7 @@ mod tests {
             complete: true,
         };
         let mut metadata = CodexHarnessMetadata {
-            retained_source: Some(source.clone()),
+            retained_source: Some(Box::new(source.clone())),
             guardian_sources: vec![source],
             ..Default::default()
         };

@@ -237,7 +237,7 @@ async fn build_and_install_compaction(
         checkpoint
             .metadata
             .get_or_insert_default()
-            .opaque_model_origin = Some(opaque_model_origin);
+            .opaque_model_origin = Some(Box::new(opaque_model_origin));
     }
     let reviewer_compaction_hash = reviewer_compaction_hash(sess, turn_context).await;
     let installed = if let Some((prefix, model_info, cutoff_world_state)) = prefix {

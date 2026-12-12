@@ -374,7 +374,7 @@ impl<'a> From<&'a RolloutItem> for RolloutItemWire<'a> {
                         id_allocation: None,
                     },
                     metadata: Some(Cow::Owned(CodexHarnessMetadata {
-                        retained_source: retained_source.clone(),
+                        retained_source: retained_source.clone().map(Box::new),
                         delivered_assistant_message: Some(marker),
                         user_input_order: Some(*acceptance_order),
                         ..Default::default()
@@ -449,7 +449,7 @@ impl From<RolloutItemWire<'_>> for RolloutItem {
                                 phase: None,
                             },
                             acceptance_order,
-                            retained_source: metadata.retained_source.clone(),
+                            retained_source: metadata.retained_source.as_deref().cloned(),
                         },
                     );
                 }

@@ -205,7 +205,7 @@ async fn provider_selection_same_thread_round_trips_compact_and_restart() -> Res
         AuthCredentialsStoreMode::File,
         AuthKeyringBackendKind::default(),
     )?;
-    write_models_cache(codex_home.path())?;
+    write_models_cache(codex_home.path()).await?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .with_env_overrides(&[
@@ -496,7 +496,7 @@ async fn provider_selection_recovers_stuck_105_with_alternative_compact_same_thr
         .with_root_config("compact_prompt = 'compact'\nmodel_auto_compact_token_limit = 10000000")
         .with_extra_config(&format!("[model_providers.omniai]\nname = 'omniai'\nbase_url = '{}/v1'\nwire_api = 'responses'\nexperimental_bearer_token = 'fixture-omniai'", alternate.uri()))
         .write(codex_home.path())?;
-    write_models_cache(codex_home.path())?;
+    write_models_cache(codex_home.path()).await?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .build_initialized_with_timeout(WAIT)
@@ -575,7 +575,7 @@ async fn provider_selection_rejects_active_turn_without_losing_work() -> Result<
         .with_provider_config("experimental_bearer_token = 'fixture-xingchi'")
         .with_extra_config(&format!("[model_providers.omniai]\nname = 'omniai'\nbase_url = '{}/v1'\nwire_api = 'responses'\nexperimental_bearer_token = 'fixture-omniai'", alternate.uri()))
         .write(codex_home.path())?;
-    write_models_cache(codex_home.path())?;
+    write_models_cache(codex_home.path()).await?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .build_initialized_with_timeout(WAIT)
@@ -628,7 +628,7 @@ async fn provider_selection_turn_commits_with_native_settings() -> Result<()> {
     let original = fixture_server("xingchi").await;
     let alternate = fixture_server("omniai").await;
     let home = TempDir::new()?;
-    write_provider_transaction_config(&home, &original, &alternate)?;
+    write_provider_transaction_config(&home, &original, &alternate).await?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(home.path())
         .build_initialized_with_timeout(WAIT)
@@ -695,7 +695,7 @@ async fn provider_selection_native_rejection_keeps_cold_route() -> Result<()> {
     let original = fixture_server("xingchi").await;
     let alternate = fixture_server("omniai").await;
     let home = TempDir::new()?;
-    write_provider_transaction_config(&home, &original, &alternate)?;
+    write_provider_transaction_config(&home, &original, &alternate).await?;
     std::fs::write(
         home.path().join("requirements.toml"),
         "allowed_approval_policies = ['never']\n",
@@ -749,7 +749,7 @@ async fn provider_selection_native_rejection_keeps_cold_route() -> Result<()> {
     Ok(())
 }
 
-fn write_provider_transaction_config(
+async fn write_provider_transaction_config(
     home: &TempDir,
     original: &MockServer,
     alternate: &MockServer,
@@ -763,7 +763,7 @@ fn write_provider_transaction_config(
             alternate.uri()
         ))
         .write(home.path())?;
-    write_models_cache(home.path())?;
+    write_models_cache(home.path()).await?;
     Ok(())
 }
 

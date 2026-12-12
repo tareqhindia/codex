@@ -91,7 +91,7 @@ pub struct ModelHistoryOrigin {
 pub struct CodexHarnessMetadata {
     /// Interpreter for opaque fields of this exact response item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub opaque_model_origin: Option<ModelHistoryOrigin>,
+    pub opaque_model_origin: Option<Box<ModelHistoryOrigin>>,
 
     /// Realtime provenance for an accepted ordinary turn input. Never model-visible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -154,7 +154,7 @@ pub struct CodexHarnessMetadata {
 
     /// Original retained evidence represented by this exact history item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retained_source: Option<RetainedSource>,
+    pub retained_source: Option<Box<RetainedSource>>,
 
     /// The harness rendered client-supplied untrusted additional context as a standalone tool output.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
