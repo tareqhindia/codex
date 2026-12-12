@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicBool;
 
 use codex_analytics::GuardianReviewSessionKind;
 use codex_history::InitialHistory;
+use codex_history::ResponseItemEnvelope;
 use codex_history::RolloutItem;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
@@ -106,9 +107,14 @@ impl GuardianReviewState {
             pending_node_repl_evidence_admission: None,
         };
         let initial_history = history.map(|history| history.initial_history).or_else(|| {
-            parent_compaction
-                .cloned()
-                .map(|item| InitialHistory::Forked(vec![RolloutItem::ResponseItem(item.into())]))
+            parent_compaction.cloned().map(|item| {
+                let mut envelope = ResponseItemEnvelope::new(item);
+                envelope
+                    .metadata
+                    .get_or_insert_default()
+                    .retain_in_children = Some(true);
+                InitialHistory::Forked(vec![RolloutItem::ResponseItem(envelope)])
+            })
         });
         (state, initial_history)
     }
