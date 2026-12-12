@@ -36,14 +36,16 @@ jobs:
           persist-credentials: false
       - name: Verify source and start resource collection
         run: ./rescue/desktop/windows-gates.ps1 Prepare
-      - uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7
+      - name: Restore locked dependencies
+        id: dependency-cache
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7
         continue-on-error: true
         timeout-minutes: 10
         with:
           path: |
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/index
-            ~/.cargo/git/db
+            ${{ env.RESCUE_CARGO_CACHE_HOME }}/registry/cache
+            ${{ env.RESCUE_CARGO_CACHE_HOME }}/registry/index
+            ${{ env.RESCUE_CARGO_CACHE_HOME }}/git/db
           key: rescue-desktop-deps-68bee04c-rust1.99.1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('codex-rs/Cargo.lock') }}
       - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8
         with:
@@ -87,16 +89,78 @@ jobs:
             ${{ env.CARGO_TARGET_DIR }}/debug/.fingerprint
             ${{ env.CARGO_TARGET_DIR }}/debug/build
             ${{ env.CARGO_TARGET_DIR }}/debug/deps
-          key: ${{ steps.compile-cache-key.outputs.key }}-debug
+          key: ${{ steps.compile-cache-key.outputs.key }}-test-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ steps.compile-cache-key.outputs.key }}-test-${{ github.sha }}-
+            ${{ steps.compile-cache-key.outputs.key }}-clippy-${{ github.sha }}-
+            ${{ steps.compile-cache-key.outputs.key }}-test-
+            ${{ steps.compile-cache-key.outputs.key }}-clippy-
+      - name: Check all affected targets with Clippy
+        id: clippy
+        run: ./rescue/desktop/windows-gates.ps1 Lint
+      - name: Bound dependency and Clippy caches
+        id: clippy-cache-size
+        continue-on-error: true
+        timeout-minutes: 3
+        if: ${{ !cancelled() && (steps.clippy.outcome == 'success' || steps.clippy.outcome == 'failure') }}
+        run: ./rescue/desktop/windows-gates.ps1 CacheSize -CacheStage Clippy
+      - name: Save locked dependencies
+        uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        continue-on-error: true
+        timeout-minutes: 10
+        if: ${{ !cancelled() && steps.dependency-cache.outputs.cache-primary-key != '' && steps.dependency-cache.outputs.cache-hit != 'true' && steps.clippy-cache-size.outputs.dependencies == 'yes' }}
+        with:
+          path: |
+            ${{ env.RESCUE_CARGO_CACHE_HOME }}/registry/cache
+            ${{ env.RESCUE_CARGO_CACHE_HOME }}/registry/index
+            ${{ env.RESCUE_CARGO_CACHE_HOME }}/git/db
+          key: ${{ steps.dependency-cache.outputs.cache-primary-key }}
+      - name: Save intermediate Clippy compilation
+        uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        continue-on-error: true
+        timeout-minutes: 10
+        if: ${{ !cancelled() && steps.compile-cache-key.outputs.key != '' && steps.clippy-cache-size.outputs.compiled == 'yes' }}
+        with:
+          path: |
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/.fingerprint
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/build
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/deps
+            ${{ env.CARGO_TARGET_DIR }}/debug/.fingerprint
+            ${{ env.CARGO_TARGET_DIR }}/debug/build
+            ${{ env.CARGO_TARGET_DIR }}/debug/deps
+          key: ${{ steps.compile-cache-key.outputs.key }}-clippy-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Run affected native and rescue suites
+        id: tests
+        if: ${{ !cancelled() && (steps.clippy.outcome == 'success' || steps.clippy.outcome == 'failure') }}
         run: ./rescue/desktop/windows-gates.ps1 Test
+      - name: Bound compiled test cache after validation
+        id: test-cache-size
+        continue-on-error: true
+        timeout-minutes: 3
+        if: ${{ !cancelled() && steps.compile-cache-key.outputs.key != '' && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        run: ./rescue/desktop/windows-gates.ps1 CacheSize -CacheStage Test
+      - name: Save compiled tests and dependencies
+        uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        continue-on-error: true
+        timeout-minutes: 10
+        if: ${{ !cancelled() && steps.debug-cache.outputs.cache-hit != 'true' && steps.test-cache-size.outputs.compiled == 'yes' }}
+        with:
+          path: |
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/.fingerprint
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/build
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/deps
+            ${{ env.CARGO_TARGET_DIR }}/debug/.fingerprint
+            ${{ env.CARGO_TARGET_DIR }}/debug/build
+            ${{ env.CARGO_TARGET_DIR }}/debug/deps
+          key: ${{ steps.compile-cache-key.outputs.key }}-test-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Verify capacity before Release cache restore
+        if: success() && endsWith(github.ref_name, '-release')
         run: ./rescue/desktop/windows-gates.ps1 ReleaseCapacity
       - uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7
         continue-on-error: true
         timeout-minutes: 15
         id: release-cache
-        if: steps.compile-cache-key.outputs.key != ''
+        if: success() && endsWith(github.ref_name, '-release') && steps.compile-cache-key.outputs.key != ''
         with:
           path: |
             ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/.fingerprint
@@ -105,15 +169,16 @@ jobs:
             ${{ env.CARGO_TARGET_DIR }}/release/.fingerprint
             ${{ env.CARGO_TARGET_DIR }}/release/build
             ${{ env.CARGO_TARGET_DIR }}/release/deps
-          key: ${{ steps.compile-cache-key.outputs.key }}-release
+          key: ${{ steps.compile-cache-key.outputs.key }}-release-${{ github.sha }}
       - name: Build and verify the native candidate
+        if: success() && endsWith(github.ref_name, '-release')
         run: ./rescue/desktop/windows-gates.ps1 Build
-      - name: Bound compiled caches before saving
-        id: compiled-cache-size
+      - name: Bound compiled Release cache
+        id: release-cache-size
         continue-on-error: true
         timeout-minutes: 3
-        if: steps.compile-cache-key.outputs.key != ''
-        run: ./rescue/desktop/windows-gates.ps1 CacheSize
+        if: success() && endsWith(github.ref_name, '-release') && steps.compile-cache-key.outputs.key != ''
+        run: ./rescue/desktop/windows-gates.ps1 CacheSize -CacheStage Release
       - name: End resource collection
         if: always()
         run: ./rescue/desktop/windows-gates.ps1 Finish
@@ -125,7 +190,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
-        if: success()
+        if: success() && endsWith(github.ref_name, '-release')
         with:
           name: desktop-candidate-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.RESCUE_DESKTOP_BUNDLE }}
@@ -134,20 +199,7 @@ jobs:
       - uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7
         continue-on-error: true
         timeout-minutes: 10
-        if: success() && steps.debug-cache.outputs.cache-hit != 'true' && steps.compiled-cache-size.outputs.debug == 'yes'
-        with:
-          path: |
-            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/.fingerprint
-            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/build
-            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/debug/deps
-            ${{ env.CARGO_TARGET_DIR }}/debug/.fingerprint
-            ${{ env.CARGO_TARGET_DIR }}/debug/build
-            ${{ env.CARGO_TARGET_DIR }}/debug/deps
-          key: ${{ steps.compile-cache-key.outputs.key }}-debug
-      - uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7
-        continue-on-error: true
-        timeout-minutes: 10
-        if: success() && steps.release-cache.outputs.cache-hit != 'true' && steps.compiled-cache-size.outputs.release == 'yes'
+        if: success() && endsWith(github.ref_name, '-release') && steps.release-cache.outputs.cache-hit != 'true' && steps.release-cache-size.outputs.compiled == 'yes'
         with:
           path: |
             ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/.fingerprint
@@ -156,4 +208,4 @@ jobs:
             ${{ env.CARGO_TARGET_DIR }}/release/.fingerprint
             ${{ env.CARGO_TARGET_DIR }}/release/build
             ${{ env.CARGO_TARGET_DIR }}/release/deps
-          key: ${{ steps.compile-cache-key.outputs.key }}-release
+          key: ${{ steps.compile-cache-key.outputs.key }}-release-${{ github.sha }}

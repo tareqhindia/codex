@@ -1,9 +1,10 @@
 #requires -Version 7.0
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Prepare','Test','Build','Finish','Sample','TestCapacity','ReleaseCapacity','CacheKey','CacheSize')][string]$Phase,
+    [Parameter(Mandatory)][ValidateSet('Prepare','Lint','Test','Build','Finish','Sample','TestCapacity','ReleaseCapacity','CacheKey','CacheSize')][string]$Phase,
     [string]$Receipts,
-    [string]$BuildRoot
+    [string]$BuildRoot,
+    [ValidateSet('Clippy','Test','Release')][string]$CacheStage = 'Test'
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -20,6 +21,17 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_REPOSITORY -ne 'tareqhindia/c
 
 function Write-Receipt([string]$Path, $Value) {
     $Value | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $Path -Encoding utf8
+}
+
+function Get-CacheBytes([string[]]$Directories) {
+    $bytes = 0L
+    foreach ($directory in $Directories) {
+        if (Test-Path -LiteralPath $directory -PathType Container) {
+            $items = Get-ChildItem -LiteralPath $directory -File -Recurse -Force
+            $bytes += [long](($items | Measure-Object Length -Sum).Sum)
+        }
+    }
+    return $bytes
 }
 
 # Run27 recorded a 3.686 GiB validation peak and a 6.009 GiB Release peak
@@ -166,6 +178,7 @@ if ($Phase -eq 'Prepare') {
         "RESCUE_DESKTOP_RECEIPTS=$receipts"
         "RESCUE_DESKTOP_BUNDLE=$bundle"
         "CARGO_TARGET_DIR=$targetDirectory"
+        "RESCUE_CARGO_CACHE_HOME=$cargoPath"
         "STABLE_GIT_COMMIT=$($env:GITHUB_SHA)"
         "TEMP=$scratch"
         "TMP=$scratch"
@@ -177,6 +190,7 @@ if ($Phase -eq 'Prepare') {
         desktopPackage = '26.1209.2770.0'
         compilerJobs = 'Measured per workload'
         nativeNextestGroups = 'default'
+        releaseLane = $env:GITHUB_REF.EndsWith('-release')
     }
     $arguments = @('-NoProfile','-File',('"' + $PSCommandPath + '"'),'Sample',
         '-Receipts',('"' + $receipts + '"'),'-BuildRoot',('"' + $root + '"'))
@@ -203,10 +217,12 @@ try {
         }
         $cl = (Get-Command cl.exe -CommandType Application).Source
         $parts = [ordered]@{
-            source = $env:GITHUB_SHA
             baseline = $baseline
             lock = (Get-FileHash -LiteralPath 'Cargo.lock').Hash
             toolchain = (rustc -Vv) -join [Environment]::NewLine
+            cargo = cargo --version
+            clippy = cargo clippy --version
+            cargoConfig = git -C $repo rev-parse HEAD:codex-rs/.cargo/config.toml
             linker = (Get-FileHash -LiteralPath $link).Hash
             cCompiler = (Get-FileHash -LiteralPath $cl).Hash
             windowsSdkVersion = $env:WindowsSDKVersion
@@ -224,46 +240,84 @@ try {
             testDebug = $env:CARGO_PROFILE_TEST_DEBUG
             devSplitDebug = $env:CARGO_PROFILE_DEV_SPLIT_DEBUGINFO
             testSplitDebug = $env:CARGO_PROFILE_TEST_SPLIT_DEBUGINFO
+            incremental = $env:CARGO_INCREMENTAL
             buildScript = (Get-FileHash -LiteralPath $PSCommandPath).Hash
         }
         $bytes = [Text.Encoding]::UTF8.GetBytes(($parts | ConvertTo-Json -Compress))
         $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
-        "key=rescue-desktop-compiled-$digest" >> $env:GITHUB_OUTPUT
+        "key=rescue-desktop-compiled-v2-$digest" >> $env:GITHUB_OUTPUT
         [void]$parts.Remove('encodedRustFlags')
         [void]$parts.Remove('rustFlags')
-        Write-Receipt (Join-Path $receipts 'compiled-cache-identity.json') $parts
+        Write-Receipt (Join-Path $receipts 'compiled-cache-identity.json') @{
+            source = $env:GITHUB_SHA
+            compatibilitySha256 = $digest
+            inputs = $parts
+        }
         return
     }
     if ($Phase -eq 'CacheSize') {
-        $sizes = [ordered]@{}
-        foreach ($profile in @('debug', 'release')) {
-            $cap = if ($profile -eq 'debug') { 2GB } else { 4GB }
-            $bytes = 0L
-            foreach ($layout in @("$target/$profile", $profile)) {
-                $profilePath = Join-Path $env:CARGO_TARGET_DIR $layout
-                foreach ($directory in @('.fingerprint','build','deps')) {
-                    $cachePath = Join-Path $profilePath $directory
-                    if (Test-Path -LiteralPath $cachePath -PathType Container) {
-                        $files = Get-ChildItem -LiteralPath $cachePath -File -Recurse -Force
-                        $bytes += [long](($files | Measure-Object Length -Sum).Sum)
-                    }
+        $profile = if ($CacheStage -eq 'Release') { 'release' } else { 'debug' }
+        $cap = if ($CacheStage -eq 'Clippy') { 3GB } else { 4GB }
+        $paths = foreach ($layout in @("$target/$profile", $profile)) {
+            foreach ($directory in @('.fingerprint','build','deps')) {
+                Join-Path $env:CARGO_TARGET_DIR "$layout/$directory"
+            }
+        }
+        $bytes = Get-CacheBytes $paths
+        $save = if ($bytes -gt 0 -and $bytes -le $cap) { 'yes' } else { 'no' }
+        "compiled=$save" >> $env:GITHUB_OUTPUT
+        $sizes = @{ compiled = @{ bytes = $bytes; capBytes = $cap; save = $save } }
+        if ($CacheStage -eq 'Clippy') {
+            $dependencyPaths = @('registry/cache', 'registry/index', 'git/db') | ForEach-Object {
+                Join-Path $env:RESCUE_CARGO_CACHE_HOME $_
+            }
+            $dependencyBytes = Get-CacheBytes $dependencyPaths
+            $dependencyCap = 2GB
+            $dependencySave = if ($dependencyBytes -gt 0 -and $dependencyBytes -le $dependencyCap) { 'yes' } else { 'no' }
+            "dependencies=$dependencySave" >> $env:GITHUB_OUTPUT
+            $sizes.dependencies = @{ bytes = $dependencyBytes; capBytes = $dependencyCap; save = $dependencySave }
+        }
+        Write-Receipt (Join-Path $receipts "compiled-cache-sizes-$CacheStage.json") $sizes
+        return
+    }
+    $testPackages = @('codex-cli','codex-app-server','codex-app-server-protocol',
+        'codex-core','codex-config','codex-api','codex-model-provider',
+        'codex-model-provider-info','codex-models-manager','codex-login','codex-history')
+    $packages = @($testPackages | ForEach-Object { '-p'; $_ })
+    if ($Phase -eq 'Lint') {
+        Assert-VolumeRoom $env:CARGO_TARGET_DIR 28GB
+        $compileWorkers = Measure-Workers Validation
+        $lintPackages = $packages + @('-p','codex-tui')
+        try {
+            cargo clippy --locked --keep-going -j $compileWorkers --all-targets --no-deps @lintPackages -- -D warnings *>&1 |
+                Tee-Object -FilePath (Join-Path $receipts 'clippy.log')
+        } catch [System.Management.Automation.NativeCommandExitException] {
+            $requiredLintFailure = $_
+            # Smaller graphs can reach targets that the combined feature graph blocked.
+            $lanes = [ordered]@{
+                dependencies = @($testPackages | Where-Object { $_ -notin @('codex-cli','codex-app-server','codex-core') })
+                core = @('codex-core')
+                appServer = @('codex-app-server')
+                tui = @('codex-tui')
+                cli = @('codex-cli')
+            }
+            foreach ($lane in $lanes.GetEnumerator()) {
+                $lanePackages = @($lane.Value | ForEach-Object { '-p'; $_ })
+                try {
+                    $compileWorkers = Measure-Workers Validation
+                    cargo clippy --locked --keep-going -j $compileWorkers --all-targets --no-deps @lanePackages -- -D warnings *>&1 |
+                        Tee-Object -FilePath (Join-Path $receipts "clippy-$($lane.Key).log")
+                } catch [System.Management.Automation.NativeCommandExitException] {
+                    Write-Host "Independent Clippy scope $($lane.Key) failed with exit code $($_.Exception.ExitCode)."
                 }
             }
-            # Leave room under the standard cache allowance for registry/git data.
-            $save = if ($bytes -gt 0 -and $bytes -le $cap) { 'yes' } else { 'no' }
-            "$profile=$save" >> $env:GITHUB_OUTPUT
-            $sizes[$profile] = @{ bytes = $bytes; capBytes = $cap; save = $save }
+            throw $requiredLintFailure
         }
-        Write-Receipt (Join-Path $receipts 'compiled-cache-sizes.json') $sizes
         return
     }
     if ($Phase -eq 'Test') {
         Assert-VolumeRoom $env:CARGO_TARGET_DIR 28GB
         $compileWorkers = Measure-Workers Validation
-        $packages = @('-p','codex-cli','-p','codex-app-server','-p','codex-app-server-protocol',
-            '-p','codex-core','-p','codex-config','-p','codex-api','-p','codex-model-provider',
-            '-p','codex-model-provider-info','-p','codex-models-manager','-p','codex-login','-p','codex-history')
-        $lintPackages = $packages + @('-p','codex-tui')
         $gates = @(
             'print_startup_config'
             'startup_config_'
@@ -301,10 +355,21 @@ try {
             'stream_no_completed'
         )
         $filter = ($gates | ForEach-Object { "test($_)" }) -join ' | '
-        cargo clippy --locked -j $compileWorkers --all-targets --no-deps @lintPackages -- -D warnings *>&1 |
-            Tee-Object -FilePath (Join-Path $receipts 'clippy.log')
         $listPath = Join-Path $receipts 'selected-tests.json'
-        cargo nextest list --locked --build-jobs $compileWorkers @packages -E $filter --message-format json | Set-Content -LiteralPath $listPath -Encoding utf8
+        try {
+            cargo nextest list --locked --build-jobs $compileWorkers @packages -E $filter --message-format json |
+                Set-Content -LiteralPath $listPath -Encoding utf8
+        } catch [System.Management.Automation.NativeCommandExitException] {
+            $discoveryFailure = $_
+            $compileWorkers = Measure-Workers Validation
+            try {
+                cargo build --locked --tests --keep-going -j $compileWorkers @packages *>&1 |
+                    Tee-Object -FilePath (Join-Path $receipts 'test-compile-diagnostics.log')
+            } catch [System.Management.Automation.NativeCommandExitException] {
+                Write-Host "Independent test compilation failed with exit code $($_.Exception.ExitCode)."
+            }
+            throw $discoveryFailure
+        }
         $selected = Get-Content -LiteralPath $listPath -Raw | ConvertFrom-Json -AsHashtable
         $names = @($selected['rust-suites'].Values | ForEach-Object {
             $_.testcases.GetEnumerator() | Where-Object { $_.Value.'filter-match'.status -eq 'matches' } |
@@ -350,6 +415,7 @@ try {
         return
     }
 
+    if (-not $env:GITHUB_REF.EndsWith('-release')) { throw 'The Release lane requires a dedicated release ref.' }
     $binaries = @('codex','codex-app-server','codex-code-mode-host',
         'codex-command-runner','codex-windows-sandbox-setup','codex-windows-sandbox-service')
     $buildArgs = @()
