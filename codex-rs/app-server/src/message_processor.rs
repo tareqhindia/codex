@@ -416,7 +416,13 @@ impl MessageProcessor {
                 config.as_ref(),
                 auth_manager.clone(),
                 installation_id,
-                Arc::new(ModelCatalogSettings::disk(config.codex_home.to_path_buf())),
+                Arc::new(
+                    ModelCatalogSettings::disk(config.codex_home.to_path_buf())
+                        .with_responses_provider_catalog(
+                            std::env::var("CODEX_RESCUE_MIXED_MODEL_PICKER")
+                                .is_ok_and(|value| value == "1"),
+                        ),
+                ),
                 runtime_auth_slot.unwrap_or_default(),
             );
             let manager = ThreadManager::new(

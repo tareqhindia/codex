@@ -345,14 +345,17 @@ impl CatalogRequestProcessor {
                 .await
                 .map_err(|err| config_load_error(&err));
         };
-        if let Some(active) = self.model_catalog.current_for_provider(provider_id).await {
+        if (provider_id == OPENAI_PROVIDER_ID || self.mixed_model_picker)
+            && let Some(active) = self.model_catalog.current_for_provider(provider_id).await
+        {
             return Ok(active);
         }
         let config = config_for_provider(&self.config_manager, Some(provider_id)).await?;
         // A named catalog must not replace the default provider's disk cache.
         let manager = self.thread_manager.temporary_models_manager_for_config(
             &config,
-            &codex_models_manager::manager::ModelCatalogSettings::default(),
+            &codex_models_manager::manager::ModelCatalogSettings::default()
+                .with_responses_provider_catalog(provider_id != OPENAI_PROVIDER_ID),
         );
         Ok((config, manager))
     }

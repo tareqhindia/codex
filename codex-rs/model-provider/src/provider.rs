@@ -756,17 +756,18 @@ impl ModelProvider for ConfiguredModelProvider {
                 codex_models_manager::ModelOrigin::ExplicitConfig,
             ));
         }
+        let responses_catalog = settings.responses_provider_catalog
+            && crate::models_endpoint::supports_responses_model_catalog(&self.info);
         let endpoint = Arc::new(
             OpenAiModelsEndpoint::new(
                 self.info.clone(),
                 self.auth_manager.clone(),
                 self.gateway_auth_manager.clone(),
             )
-            .with_runtime_auth(self.catalog_runtime_auth.clone()),
+            .with_runtime_auth(self.catalog_runtime_auth.clone())
+            .with_responses_model_catalog(responses_catalog),
         );
         let auth_manager = self.auth_manager.clone();
-        let responses_catalog =
-            crate::models_endpoint::supports_responses_model_catalog(&self.info);
         let manager = OpenAiModelsManager::with_settings(settings, endpoint, auth_manager);
         if responses_catalog || self.info.model_catalog_url.is_some() {
             Arc::new(manager.with_provider_catalog())
