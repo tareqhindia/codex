@@ -97,6 +97,13 @@ pub(crate) fn guardian_checkpoint_diagnostic_tag(id: &str) -> u64 {
     })
 }
 
+pub(crate) fn guardian_checkpoint_diagnostic_item_tag(
+    item: &codex_protocol::models::ResponseItem,
+) -> Option<u64> {
+    item.id()
+        .map(|id| guardian_checkpoint_diagnostic_tag(id.as_str()))
+}
+
 /// Evidence from the issuing MCP binding. The declaration is only for Responses replay.
 #[derive(Clone)]
 pub(crate) struct EncryptedMcpCall {

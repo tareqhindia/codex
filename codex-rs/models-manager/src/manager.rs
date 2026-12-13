@@ -1199,7 +1199,7 @@ impl OpenAiModelsManager {
                     target: "codex_guardian_checkpoint_diagnostic",
                     stage = "model_catalog_cache_lookup",
                     cache_configured = false,
-                    cache_hit = false,
+                    cache_entry_applied = false,
                 );
             }
             return None;
@@ -1220,7 +1220,7 @@ impl OpenAiModelsManager {
                         target: "codex_guardian_checkpoint_diagnostic",
                         stage = "model_catalog_cache_lookup",
                         cache_configured = true,
-                        cache_hit = false,
+                        cache_entry_applied = false,
                         blocked_by_access_rejection = true,
                     );
                 }
@@ -1236,7 +1236,7 @@ impl OpenAiModelsManager {
                         target: "codex_guardian_checkpoint_diagnostic",
                         stage = "model_catalog_cache_lookup",
                         cache_configured = true,
-                        cache_hit = false,
+                        cache_entry_applied = false,
                         cache_entry_available = false,
                     );
                 }
@@ -1249,7 +1249,7 @@ impl OpenAiModelsManager {
                         target: "codex_guardian_checkpoint_diagnostic",
                         stage = "model_catalog_cache_lookup",
                         cache_configured = true,
-                        cache_hit = false,
+                        cache_entry_applied = false,
                         cache_load_error = true,
                     );
                 }
@@ -1270,7 +1270,7 @@ impl OpenAiModelsManager {
                     target: "codex_guardian_checkpoint_diagnostic",
                     stage = "model_catalog_cache_lookup",
                     cache_configured = true,
-                    cache_hit = false,
+                    cache_entry_applied = false,
                     cache_entry_available = true,
                     version_matches = false,
                 );
@@ -1286,7 +1286,7 @@ impl OpenAiModelsManager {
                     target: "codex_guardian_checkpoint_diagnostic",
                     stage = "model_catalog_cache_lookup",
                     cache_configured = true,
-                    cache_hit = false,
+                    cache_entry_applied = false,
                     cache_entry_available = true,
                     version_matches = true,
                     cached_identity_matches,
@@ -1305,12 +1305,12 @@ impl OpenAiModelsManager {
                 target: "codex_guardian_checkpoint_diagnostic",
                 stage = "model_catalog_cache_lookup",
                 cache_configured = true,
-                cache_hit = applied,
+                cache_entry_applied = applied,
                 cache_entry_available = true,
                 version_matches = true,
                 cached_identity_matches = true,
                 endpoint_identity_matches = true,
-                metadata_count = current.entry.models.len(),
+                current_metadata_count = current.entry.models.len(),
             );
         }
         applied.then_some(Resolution::Cached(layer, current.generation))

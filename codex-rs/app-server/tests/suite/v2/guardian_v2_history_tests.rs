@@ -227,13 +227,19 @@ async fn guardians_retain_evidence_after_compaction_and_resume(
                             luna_response(&classifier, request).await
                         } else if request["client_metadata"]["x-openai-subagent"] == "guardian" {
                             if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
-                                let checkpoint_in_request = request["input"]
-                                    .as_array()
-                                    .is_some_and(|input| input.contains(&checkpoint));
+                                let observed_checkpoint = request["input"].as_array().and_then(|input| {
+                                    input.iter().rev().find(|item| {
+                                        item["type"] == "compaction" && item["id"] == checkpoint["id"]
+                                    })
+                                });
                                 eprintln!(
-                                    "GUARDIAN_CHECKPOINT_PROBE stage=final_http_request checkpoint_tag={} item_kind=compaction checkpoint_present={checkpoint_in_request} previous_response_id_present={}",
+                                    "GUARDIAN_CHECKPOINT_PROBE stage=final_http_request checkpoint_tag={} item_kind=compaction checkpoint_present={} checkpoint_payload_matches={} previous_response_id_non_null={}",
                                     checkpoint_diagnostic_tag("cmp_repository"),
-                                    request.get("previous_response_id").is_some()
+                                    observed_checkpoint.is_some(),
+                                    observed_checkpoint == Some(&checkpoint),
+                                    request
+                                        .get("previous_response_id")
+                                        .is_some_and(|value| !value.is_null())
                                 );
                             }
                             review_requests

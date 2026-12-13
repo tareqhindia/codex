@@ -2266,24 +2266,15 @@ async fn run_sampling_request(
         let mut ran_pre_compact = false;
         let (projected, has_audio) = loop {
             if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
-                let checkpoint_present = input.history.annotated_items().iter().any(|envelope| {
-                    matches!(
-                        envelope.item,
-                        ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
-                    )
-                });
+                let checkpoint =
+                    codex_history::CompactionCheckpoint::latest(input.history.annotated_items());
                 tracing::warn!(
                     target: "codex_guardian_checkpoint_diagnostic",
                     stage = "sampling_history_before_projection",
-                    checkpoint_present,
-                    checkpoint_tag = ?input.history.annotated_items().iter().find_map(|envelope| {
-                        match &envelope.item {
-                            ResponseItem::Compaction { id, .. }
-                            | ResponseItem::ContextCompaction { id, .. } => id.as_deref()
-                                .map(crate::guardian::guardian_checkpoint_diagnostic_tag),
-                            _ => None,
-                        }
-                    }),
+                    checkpoint_present = checkpoint.is_some(),
+                    checkpoint_tag = ?checkpoint.and_then(|checkpoint|
+                        crate::guardian::guardian_checkpoint_diagnostic_item_tag(checkpoint.item)),
+                    guardian_reviewer = crate::guardian::is_basic_session_source(&turn_context.session_source),
                     native_openai = turn_context.provider.info().is_openai(),
                 );
             }
@@ -2298,22 +2289,14 @@ async fn run_sampling_request(
                 .for_prompt_annotated(modalities, sess.services.image_store.as_ref())
                 .await;
             if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
-                let checkpoint_present = prompt.iter().any(|envelope| {
-                    matches!(
-                        envelope.item,
-                        ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
-                    )
-                });
+                let checkpoint = codex_history::CompactionCheckpoint::latest(&prompt);
                 tracing::warn!(
                     target: "codex_guardian_checkpoint_diagnostic",
                     stage = "sampling_history_after_projection",
-                    checkpoint_present,
-                    checkpoint_tag = ?prompt.iter().find_map(|envelope| match &envelope.item {
-                        ResponseItem::Compaction { id, .. }
-                        | ResponseItem::ContextCompaction { id, .. } => id.as_deref()
-                            .map(crate::guardian::guardian_checkpoint_diagnostic_tag),
-                        _ => None,
-                    }),
+                    checkpoint_present = checkpoint.is_some(),
+                    checkpoint_tag = ?checkpoint.and_then(|checkpoint|
+                        crate::guardian::guardian_checkpoint_diagnostic_item_tag(checkpoint.item)),
+                    guardian_reviewer = crate::guardian::is_basic_session_source(&turn_context.session_source),
                     native_openai = turn_context.provider.info().is_openai(),
                 );
             }
@@ -2388,6 +2371,20 @@ async fn run_sampling_request(
                 &responses_metadata,
             )
             .await?;
+            if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
+                let checkpoint = prompt.input.iter().rev().find(|item| {
+                    matches!(
+                        item,
+                        ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
+                    )
+                });
+                tracing::warn!(
+                    target: "codex_guardian_checkpoint_diagnostic",
+                    stage = "sampling_guardian_prompt_prepared",
+                    checkpoint_present = checkpoint.is_some(),
+                    checkpoint_tag = ?checkpoint.and_then(crate::guardian::guardian_checkpoint_diagnostic_item_tag),
+                );
+            }
         }
         if first_attempt && turn_context.config.notify.is_some() {
             notify_messages = legacy_notify_input_messages(&prompt.input);

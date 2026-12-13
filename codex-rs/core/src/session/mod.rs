@@ -5439,25 +5439,16 @@ impl Session {
                 resume_metadata: Some(resume_metadata),
             };
             if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
-                let replacement_checkpoint_tag = compacted_item
+                let replacement_checkpoint = compacted_item
                     .replacement_history
-                    .as_ref()
-                    .and_then(|items| {
-                        items.iter().find_map(|envelope| match &envelope.item {
-                            codex_protocol::models::ResponseItem::Compaction { id, .. }
-                            | codex_protocol::models::ResponseItem::ContextCompaction {
-                                id, ..
-                            } => id
-                                .as_deref()
-                                .map(crate::guardian::guardian_checkpoint_diagnostic_tag),
-                            _ => None,
-                        })
-                    });
+                    .as_deref()
+                    .and_then(codex_history::CompactionCheckpoint::latest);
                 tracing::warn!(
                     target: "codex_guardian_checkpoint_diagnostic",
                     stage = "compaction_checkpoint_captured",
-                    checkpoint_present = replacement_checkpoint_tag.is_some(),
-                    checkpoint_tag = ?replacement_checkpoint_tag,
+                    checkpoint_present = replacement_checkpoint.is_some(),
+                    checkpoint_tag = ?replacement_checkpoint.and_then(|checkpoint|
+                        crate::guardian::guardian_checkpoint_diagnostic_item_tag(checkpoint.item)),
                     replacement_history_present = compacted_item.replacement_history.is_some(),
                 );
             }
@@ -5489,27 +5480,19 @@ impl Session {
         ];
         let persisted = self.persist_rollout_items(&rollout_items).await;
         if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
-            let checkpoint_tag = rollout_items.iter().find_map(|item| match item {
+            let checkpoint = rollout_items.iter().find_map(|item| match item {
                 RolloutItem::Compacted(compacted) => compacted
                     .replacement_history
-                    .as_ref()
-                    .and_then(|items| {
-                        items.iter().find_map(|envelope| match &envelope.item {
-                            codex_protocol::models::ResponseItem::Compaction { id, .. }
-                            | codex_protocol::models::ResponseItem::ContextCompaction {
-                                id, ..
-                            } => id
-                                .as_deref()
-                                .map(crate::guardian::guardian_checkpoint_diagnostic_tag),
-                            _ => None,
-                        })
-                    }),
+                    .as_deref()
+                    .and_then(codex_history::CompactionCheckpoint::latest),
                 _ => None,
             });
             tracing::warn!(
                 target: "codex_guardian_checkpoint_diagnostic",
                 stage = "compaction_checkpoint_persisted",
-                checkpoint_tag = ?checkpoint_tag,
+                checkpoint_present = checkpoint.is_some(),
+                checkpoint_tag = ?checkpoint.and_then(|checkpoint|
+                        crate::guardian::guardian_checkpoint_diagnostic_item_tag(checkpoint.item)),
                 live_thread_present = self.live_thread().is_some(),
                 rollout_write_reported_success = persisted,
             );

@@ -564,23 +564,17 @@ impl ContextManager {
         let mut saw_legacy_compaction_without_replacement_history = false;
         if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
             let replacement_history = history_checkpoint
-                .and_then(|checkpoint| checkpoint.compacted.replacement_history.as_ref());
-            let checkpoint_tag = replacement_history.and_then(|items| {
-                items.iter().find_map(|envelope| match &envelope.item {
-                    codex_protocol::models::ResponseItem::Compaction { id, .. }
-                    | codex_protocol::models::ResponseItem::ContextCompaction { id, .. } => id
-                        .as_deref()
-                        .map(crate::guardian::guardian_checkpoint_diagnostic_tag),
-                    _ => None,
-                })
-            });
+                .and_then(|checkpoint| checkpoint.compacted.replacement_history.as_deref());
+            let checkpoint =
+                replacement_history.and_then(codex_history::CompactionCheckpoint::latest);
             tracing::warn!(
                 target: "codex_guardian_checkpoint_diagnostic",
                 stage = "rollout_checkpoint_selected_for_restore",
                 selected_compacted_checkpoint = history_checkpoint.is_some(),
                 replacement_history_present = replacement_history.is_some(),
-                checkpoint_present = checkpoint_tag.is_some(),
-                checkpoint_tag = ?checkpoint_tag,
+                checkpoint_present = checkpoint.is_some(),
+                checkpoint_tag = ?checkpoint.and_then(|checkpoint|
+                        crate::guardian::guardian_checkpoint_diagnostic_item_tag(checkpoint.item)),
             );
         }
         if let Some(checkpoint) = history_checkpoint
@@ -595,18 +589,14 @@ impl ContextManager {
                 None,
             );
             if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
-                let checkpoint_tag = items.iter().find_map(|envelope| match &envelope.item {
-                    codex_protocol::models::ResponseItem::Compaction { id, .. }
-                    | codex_protocol::models::ResponseItem::ContextCompaction { id, .. } => id
-                        .as_deref()
-                        .map(crate::guardian::guardian_checkpoint_diagnostic_tag),
-                    _ => None,
-                });
+                let checkpoint =
+                    codex_history::CompactionCheckpoint::latest(history.annotated_items());
                 tracing::warn!(
                     target: "codex_guardian_checkpoint_diagnostic",
                     stage = "rollout_replacement_history_restored",
-                    checkpoint_tag = ?checkpoint_tag,
-                    checkpoint_present = checkpoint_tag.is_some(),
+                    checkpoint_tag = ?checkpoint.and_then(|checkpoint|
+                        crate::guardian::guardian_checkpoint_diagnostic_item_tag(checkpoint.item)),
+                    checkpoint_present = checkpoint.is_some(),
                 );
             }
         }

@@ -516,24 +516,24 @@ async fn run_review_on_session(
                 GuardianContextMode::from_history(parent_history.as_ref()),
                 &params.spawn_config.features,
             );
-            let loaded_parent_checkpoint = policy
-                .parent_compaction(params.parent_history.annotated_items())?
+            let parent_compaction =
+                policy.parent_compaction(params.parent_history.annotated_items())?;
+            let reviewer_checkpoint =
+                codex_history::CompactionCheckpoint::latest(reviewer_history.annotated_items());
+            let loaded_parent_checkpoint = parent_compaction
                 .as_ref()
-                .zip(codex_history::CompactionCheckpoint::latest(
-                    reviewer_history.annotated_items(),
-                ))
+                .zip(reviewer_checkpoint)
                 .is_some_and(|(parent, loaded)| parent == loaded.item);
             if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
                 tracing::warn!(
                     target: "codex_guardian_checkpoint_diagnostic",
                     stage = "loaded_parent_checkpoint",
-                    parent_checkpoint_present = policy
-                        .parent_compaction(params.parent_history.annotated_items())?
-                        .is_some(),
-                    checkpoint_tag = ?policy
-                        .parent_compaction(params.parent_history.annotated_items())?
-                        .and_then(|item| item.id())
-                        .map(|id| crate::guardian::guardian_checkpoint_diagnostic_tag(id.as_str())),
+                    parent_checkpoint_present = parent_compaction.is_some(),
+                    parent_checkpoint_tag = ?parent_compaction.as_ref()
+                        .and_then(crate::guardian::guardian_checkpoint_diagnostic_item_tag),
+                    reviewer_checkpoint_present = reviewer_checkpoint.is_some(),
+                    reviewer_checkpoint_tag = ?reviewer_checkpoint.and_then(|checkpoint|
+                        crate::guardian::guardian_checkpoint_diagnostic_item_tag(checkpoint.item)),
                     checkpoint_matches_reviewer_history = loaded_parent_checkpoint,
                 );
             }
@@ -570,16 +570,15 @@ async fn run_review_on_session(
             if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
                 tracing::warn!(
                     target: "codex_guardian_checkpoint_diagnostic",
-                    stage = "guardian_prompt_items",
+                    stage = "guardian_prompt_source",
                     transcript_source = if loaded_parent_checkpoint {
                         "loaded_parent_checkpoint"
                     } else {
                         "retained_parent_history"
                     },
-                    checkpoint_tag = ?policy
-                        .parent_compaction(params.parent_history.annotated_items())?
-                        .and_then(|item| item.id())
-                        .map(|id| crate::guardian::guardian_checkpoint_diagnostic_tag(id.as_str())),
+                    parent_checkpoint_present = parent_compaction.is_some(),
+                    parent_checkpoint_tag = ?parent_compaction.as_ref()
+                        .and_then(crate::guardian::guardian_checkpoint_diagnostic_item_tag),
                     checkpoint_matches_reviewer_history = loaded_parent_checkpoint,
                 );
             }

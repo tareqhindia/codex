@@ -49,7 +49,7 @@ $groups = @(
     @{
         name = 'core-lib'
         package = 'codex-core'
-        binaryFilter = 'codex-core'
+        binaryFilter = 'codex_core'
         binary = 'codex-core'
         scope = @('-p', 'codex-core', '--lib')
         tests = $coreUnitGuards
@@ -271,23 +271,29 @@ try {
                 $files = @(Get-ChildItem -LiteralPath $directory -File -Recurse -Force)
                 if ([IO.Path]::GetFileName($directory) -eq 'deps') {
                     $excluded = @($files | Where-Object Extension -eq '.exe')
-                    $excludedExecutableBytes += [long](($excluded | Measure-Object -Property Length -Sum).Sum)
+                    if ($excluded.Count -gt 0) {
+                        $excludedExecutableBytes += [long](($excluded | Measure-Object -Property Length -Sum).Sum)
+                    }
                     $files = @($files | Where-Object Extension -ne '.exe')
                 }
-                $bytes += [long](($files | Measure-Object -Property Length -Sum).Sum)
+                if ($files.Count -gt 0) {
+                    $bytes += [long](($files | Measure-Object -Property Length -Sum).Sum)
+                }
             }
         }
-        $cacheable = $bytes -le 4GB
+        $cacheable = $bytes -gt 0 -and $bytes -le 4GB
         $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
         $dependencyBytes = 0L
         foreach ($directory in @('registry/cache', 'registry/index')) {
             $path = Join-Path $cargoHome $directory
             if (Test-Path -LiteralPath $path -PathType Container) {
-                $dependencyBytes += [long](Get-ChildItem -LiteralPath $path -File -Recurse -Force |
-                    Measure-Object -Property Length -Sum).Sum
+                $files = @(Get-ChildItem -LiteralPath $path -File -Recurse -Force)
+                if ($files.Count -gt 0) {
+                    $dependencyBytes += [long](($files | Measure-Object -Property Length -Sum).Sum)
+                }
             }
         }
-        $dependenciesCacheable = $dependencyBytes -le 2GB
+        $dependenciesCacheable = $dependencyBytes -gt 0 -and $dependencyBytes -le 2GB
         Write-Receipt (Join-Path $env:RESCUE_DIAGNOSTIC_RECEIPTS 'compiled-cache-size.json') @{
             compiledBytes = $bytes
             compiledMaximumBytes = 4GB
