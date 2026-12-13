@@ -16,6 +16,7 @@ use codex_features::Feature;
 use codex_guardian_reviewer::ReviewerPool;
 use codex_guardian_reviewer::ReviewerRequest;
 use codex_guardian_reviewer::ReviewerSelection;
+use codex_history::ResponseItemEnvelope;
 use codex_protocol::protocol::TurnEnvironmentSelection;
 
 #[derive(Clone)]
@@ -26,7 +27,7 @@ pub struct PreparedGuardianContext {
     inference: Option<Arc<crate::guardian::GuardianInferenceContext>>,
     context_policy: ReviewContextPolicy,
     key: GuardianReviewSessionReuseKey,
-    parent_compaction: Option<ResponseItem>,
+    parent_compaction: Option<ResponseItemEnvelope>,
     reviewer_selection: ReviewerSelection,
     pub history_reset: CancellationToken,
 }
@@ -53,7 +54,9 @@ impl PreparedGuardianContext {
         } else {
             None
         };
-        let parent_compaction = context_policy.parent_compaction(history.annotated_items())?;
+        let parent_compaction = context_policy
+            .parent_compaction(history.annotated_items())?
+            .cloned();
         let mut instructions = parent.inherited_instructions().await;
         context.capture_project_instructions(&parent).await;
         instructions.project_snapshot = context.project_instructions.clone();
@@ -240,7 +243,7 @@ impl PreparedGuardianContext {
                 .zip(codex_history::CompactionCheckpoint::latest(
                     history.annotated_items(),
                 ))
-                .is_some_and(|(parent, loaded)| parent == loaded.item);
+                .is_some_and(|(parent, loaded)| &parent.item == loaded.item);
         }
         let context = GuardianReviewSessionReuseKey {
             user_instructions: inherited.user,

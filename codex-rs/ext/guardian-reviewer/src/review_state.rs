@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use codex_analytics::GuardianReviewSessionKind;
+use codex_history::CodexHarnessMetadata;
 use codex_history::InitialHistory;
 use codex_history::ResponseItemEnvelope;
 use codex_history::RolloutItem;
@@ -74,7 +75,7 @@ impl GuardianReviewState {
         kind: GuardianReviewSessionKind,
         snapshot: Option<GuardianReviewForkSnapshot>,
         reviewer_selection: ReviewerSelection,
-        parent_compaction: Option<&ResponseItem>,
+        parent_compaction: Option<&ResponseItemEnvelope>,
     ) -> (Self, Option<InitialHistory>) {
         let mut conversation = snapshot
             .filter(|_| reviewer_selection == ReviewerSelection::ReuseIfAvailable)
@@ -107,9 +108,20 @@ impl GuardianReviewState {
             pending_node_repl_evidence_admission: None,
         };
         let initial_history = history.map(|history| history.initial_history).or_else(|| {
-            parent_compaction.cloned().map(|item| {
-                let mut envelope = ResponseItemEnvelope::new(item);
-                envelope.metadata.get_or_insert_default().retain_in_children = Some(true);
+            parent_compaction.map(|parent| {
+                // Preserve the producing route on the forked checkpoint. Other
+                // parent metadata belongs to the parent history.
+                let envelope = ResponseItemEnvelope {
+                    item: parent.item.clone(),
+                    metadata: Some(CodexHarnessMetadata {
+                        opaque_model_origin: parent
+                            .metadata
+                            .as_ref()
+                            .and_then(|metadata| metadata.opaque_model_origin.clone()),
+                        retain_in_children: Some(true),
+                        ..Default::default()
+                    }),
+                };
                 InitialHistory::Forked(vec![RolloutItem::ResponseItem(envelope)])
             })
         });
