@@ -4,7 +4,6 @@
 use codex_features::Feature;
 use codex_features::Features;
 use codex_history::ResponseItemEnvelope;
-use codex_protocol::models::ResponseItem;
 
 use crate::GuardianContextMode;
 
@@ -33,11 +32,14 @@ impl ReviewContextPolicy {
     pub fn parent_compaction(
         self,
         history: &[ResponseItemEnvelope],
-    ) -> anyhow::Result<Option<ResponseItem>> {
+    ) -> anyhow::Result<Option<&ResponseItemEnvelope>> {
         if matches!(self, Self::Legacy | Self::Independent) {
             return Ok(None);
         }
-        let Some(checkpoint) = codex_history::CompactionCheckpoint::latest(history) else {
+        let Some((envelope, checkpoint)) = history.iter().rev().find_map(|envelope| {
+            codex_history::CompactionCheckpoint::from_item(&envelope.item, None)
+                .map(|checkpoint| (envelope, checkpoint))
+        }) else {
             return Ok(None);
         };
         let valid = checkpoint.is_usable();
@@ -51,6 +53,6 @@ impl ReviewContextPolicy {
         );
         // The synchronous reviewer can consume checkpoints across advertised comp_hash
         // values. Let the backend validate the payload; review errors still fail closed.
-        Ok(Some(checkpoint.item.clone()))
+        Ok(Some(envelope))
     }
 }

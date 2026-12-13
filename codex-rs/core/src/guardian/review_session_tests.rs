@@ -539,8 +539,9 @@ async fn encrypted_parent_compaction_requires_original_item_id(mode: GuardianCon
     assert_eq!(
         policy
             .parent_compaction(history.annotated_items())
-            .expect("valid checkpoint"),
-        Some(item)
+            .expect("valid checkpoint")
+            .map(|envelope| &envelope.item),
+        Some(&item)
     );
     // The latest unusable checkpoint must not fall back to the older valid one.
     let mut items = history.annotated_items().to_vec();

@@ -16,6 +16,7 @@ use codex_features::Feature;
 use codex_guardian_reviewer::ReviewerPool;
 use codex_guardian_reviewer::ReviewerRequest;
 use codex_guardian_reviewer::ReviewerSelection;
+use codex_history::ResponseItemEnvelope;
 use codex_protocol::protocol::TurnEnvironmentSelection;
 
 #[derive(Clone)]
@@ -26,7 +27,7 @@ pub struct PreparedGuardianContext {
     inference: Option<Arc<crate::guardian::GuardianInferenceContext>>,
     context_policy: ReviewContextPolicy,
     key: GuardianReviewSessionReuseKey,
-    parent_compaction: Option<ResponseItem>,
+    parent_compaction: Option<ResponseItemEnvelope>,
     reviewer_selection: ReviewerSelection,
     pub history_reset: CancellationToken,
 }
@@ -53,7 +54,9 @@ impl PreparedGuardianContext {
         } else {
             None
         };
-        let parent_compaction = context_policy.parent_compaction(history.annotated_items())?;
+        let parent_compaction = context_policy
+            .parent_compaction(history.annotated_items())?
+            .cloned();
         if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
             tracing::warn!(
                 target: "codex_guardian_checkpoint_diagnostic",
@@ -61,8 +64,7 @@ impl PreparedGuardianContext {
                 checkpoint_present = parent_compaction.is_some(),
                 checkpoint_tag = ?parent_compaction
                     .as_ref()
-                    .and_then(|item| item.id())
-                    .map(|id| crate::guardian::guardian_checkpoint_diagnostic_tag(id.as_str())),
+                    .and_then(|envelope| crate::guardian::guardian_checkpoint_diagnostic_item_tag(&envelope.item)),
                 context_mode = context_mode.as_str(),
             );
         }
@@ -158,13 +160,13 @@ impl PreparedGuardianContext {
                         codex_history::RolloutItem::ResponseItem(envelope) => self
                             .parent_compaction
                             .as_ref()
-                            .is_some_and(|parent| &envelope.item == parent),
+                            .is_some_and(|parent| envelope.item == parent.item),
                         codex_history::RolloutItem::Compacted(compacted) => {
                             compacted.replacement_history.as_ref().is_some_and(|items| {
                                 items.iter().any(|envelope| {
                                     self.parent_compaction
                                         .as_ref()
-                                        .is_some_and(|parent| &envelope.item == parent)
+                                        .is_some_and(|parent| envelope.item == parent.item)
                                 })
                             })
                         }
@@ -178,8 +180,7 @@ impl PreparedGuardianContext {
                 checkpoint_tag = ?self
                     .parent_compaction
                     .as_ref()
-                    .and_then(|item| item.id())
-                    .map(|id| crate::guardian::guardian_checkpoint_diagnostic_tag(id.as_str())),
+                    .and_then(|envelope| crate::guardian::guardian_checkpoint_diagnostic_item_tag(&envelope.item)),
                 initial_history_contains_checkpoint,
                 selected_mode,
             );
@@ -293,7 +294,7 @@ impl PreparedGuardianContext {
                 .parent_compaction
                 .as_ref()
                 .zip(reviewer_checkpoint)
-                .is_some_and(|(parent, loaded)| parent == loaded.item);
+                .is_some_and(|(parent, loaded)| &parent.item == loaded.item);
             state.fresh_parent_checkpoint &= checkpoint_matches_after_bind;
             if std::env::var_os("CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS").is_some() {
                 tracing::warn!(
@@ -301,7 +302,7 @@ impl PreparedGuardianContext {
                     stage = "reviewer_history_after_bind",
                     parent_checkpoint_present = self.parent_compaction.is_some(),
                     parent_checkpoint_tag = ?self.parent_compaction.as_ref()
-                        .and_then(crate::guardian::guardian_checkpoint_diagnostic_item_tag),
+                        .and_then(|envelope| crate::guardian::guardian_checkpoint_diagnostic_item_tag(&envelope.item)),
                     reviewer_checkpoint_present = reviewer_checkpoint.is_some(),
                     reviewer_checkpoint_tag = ?reviewer_checkpoint.and_then(|checkpoint|
                         crate::guardian::guardian_checkpoint_diagnostic_item_tag(checkpoint.item)),
