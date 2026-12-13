@@ -98,7 +98,8 @@ function Invoke-NextestList($Group) {
     $stderr = Join-Path $env:RESCUE_DIAGNOSTIC_RECEIPTS "list-$($Group.name).stderr.log"
     $scope = $Group.scope
     $filter = Get-GroupFilter $Group
-    cargo nextest list --locked --build-jobs 1 @scope -E $filter --message-format json 1> $output 2> $stderr
+    $buildJobs = [int]$env:RESCUE_DIAGNOSTIC_BUILD_JOBS
+    cargo nextest list --locked --build-jobs $buildJobs @scope -E $filter --message-format json 1> $output 2> $stderr
     if ($LASTEXITCODE -ne 0) {
         throw "Nextest list failed for $($Group.name) with exit code $LASTEXITCODE."
     }
@@ -152,6 +153,7 @@ try {
         if ($workers -lt 1) {
             throw 'The runner lacks the measured RAM or commit headroom for one validation worker.'
         }
+        $buildJobs = [Math]::Min(2, $workers)
         $root = 'D:\cx-guardian-diagnostic'
         $receipts = Join-Path $env:RUNNER_TEMP 'guardian-diagnostic-receipts'
         $scratch = Join-Path $root 'tmp'
@@ -163,6 +165,7 @@ try {
         @(
             "RESCUE_DIAGNOSTIC_RECEIPTS=$receipts"
             "CARGO_TARGET_DIR=$targetDirectory"
+            "RESCUE_DIAGNOSTIC_BUILD_JOBS=$buildJobs"
             "TEMP=$scratch"
             "TMP=$scratch"
             'CODEX_GUARDIAN_CHECKPOINT_DIAGNOSTICS=1'
@@ -174,7 +177,7 @@ try {
             freeRamBytes = $memory
             commitHeadroomBytes = $commit
             measuredValidationWorkers = $workers
-            cargoBuildJobs = 1
+            cargoBuildJobs = $buildJobs
             nextestTestThreads = 1
             expectedSelectedTests = @(Get-ExpectedIdentifiers)
         }
@@ -239,13 +242,14 @@ try {
         return
     }
     if ($Phase -eq 'Run') {
+        $buildJobs = [int]$env:RESCUE_DIAGNOSTIC_BUILD_JOBS
         foreach ($group in $groups) { [void](Invoke-NextestList $group) }
         $failures = @()
         foreach ($group in $groups) {
             $scope = $group.scope
             $filter = Get-GroupFilter $group
             $log = Join-Path $env:RESCUE_DIAGNOSTIC_RECEIPTS "nextest-$($group.name).log"
-            cargo nextest run --locked --build-jobs 1 --test-threads 1 --no-fail-fast --success-output immediate @scope -E $filter *> $log
+            cargo nextest run --locked --build-jobs $buildJobs --test-threads 1 --no-fail-fast --success-output immediate @scope -E $filter *> $log
             if ($LASTEXITCODE -ne 0) {
                 $failures += "$($group.name)=$LASTEXITCODE"
             }
