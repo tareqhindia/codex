@@ -87,11 +87,11 @@ jobs:
             D:\cx-guardian-diagnostic\target\x86_64-pc-windows-msvc\debug\.fingerprint
             D:\cx-guardian-diagnostic\target\x86_64-pc-windows-msvc\debug\build
             D:\cx-guardian-diagnostic\target\x86_64-pc-windows-msvc\debug\deps
-            !D:\cx-guardian-diagnostic\target\x86_64-pc-windows-msvc\debug\deps\*.exe
+            !D:\cx-guardian-diagnostic\target\x86_64-pc-windows-msvc\debug\deps\**\*.exe
             D:\cx-guardian-diagnostic\target\debug\.fingerprint
             D:\cx-guardian-diagnostic\target\debug\build
             D:\cx-guardian-diagnostic\target\debug\deps
-            !D:\cx-guardian-diagnostic\target\debug\deps\*.exe
+            !D:\cx-guardian-diagnostic\target\debug\deps\**\*.exe
           key: ${{ steps.compile-cache-key.outputs.key }}-diagnostic-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             ${{ steps.compile-cache-key.outputs.key }}-diagnostic-
@@ -128,11 +128,11 @@ jobs:
             D:\cx-guardian-diagnostic\target\x86_64-pc-windows-msvc\debug\.fingerprint
             D:\cx-guardian-diagnostic\target\x86_64-pc-windows-msvc\debug\build
             D:\cx-guardian-diagnostic\target\x86_64-pc-windows-msvc\debug\deps
-            !D:\cx-guardian-diagnostic\target\x86_64-pc-windows-msvc\debug\deps\*.exe
+            !D:\cx-guardian-diagnostic\target\x86_64-pc-windows-msvc\debug\deps\**\*.exe
             D:\cx-guardian-diagnostic\target\debug\.fingerprint
             D:\cx-guardian-diagnostic\target\debug\build
             D:\cx-guardian-diagnostic\target\debug\deps
-            !D:\cx-guardian-diagnostic\target\debug\deps\*.exe
+            !D:\cx-guardian-diagnostic\target\debug\deps\**\*.exe
           key: ${{ steps.compile-cache-key.outputs.key }}-diagnostic-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         if: always() && steps.prepare.outcome == 'success'
